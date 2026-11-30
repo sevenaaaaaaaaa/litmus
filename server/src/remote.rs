@@ -105,6 +105,121 @@ pub(super) fn unchanged(root: &Path, server: &str, path: &str, remote: &str) -> 
     baseline.is_file() && std::fs::read_to_string(fingerprint_path(root, server, path)).ok().as_deref() == Some(remote)
 }
 
+/// 本机 Notes/ 下可同步的文档（Notes/*.md|html），跳过软链、点文件与冲突副本
+/// （「-远端冲突-」「-本机冲突-」是同步机制自己的产物，双方版本都在里面，永不推送），
+/// 相对路径有序。
+pub(super) fn local_docs(root: &Path) -> Vec<String> {
+    let notes = root.join("Notes");
+    let mut out = Vec::new();
+    let mut stack = vec![notes];
+    while let Some(dir) = stack.pop() {
+        let Ok(rd) = std::fs::read_dir(&dir) else { continue };
+        for entry in rd.flatten() {
+            let Ok(meta) = std::fs::symlink_metadata(entry.path()) else { continue };
+            let name = entry.file_name().to_string_lossy().to_string();
+            if meta.is_symlink() { continue; }
+            if meta.is_dir() {
+                if !name.starts_with('.') { stack.push(entry.path()); }
+                continue;
+            }
+            if name.contains("-远端冲突-") || name.contains("-本机冲突-") { continue; }
+            let entry_path = entry.path();
+            let Ok(rel_path) = entry_path.strip_prefix(root) else { continue };
+            let rel = rel_path.to_string_lossy().replace('\\', "/");
+            if valid_path(&rel) { out.push(rel); }
+        }
+    }
+    out.sort();
+    out
+}
+
+/// 本机改动在服务器上的落点：两边都改过（或从未拉过远端就有同名）→ 以「本机冲突副本」
+/// 名义另传一份，远端原文不动；正常上传 → 远端原文被本机版本接替（有 x-base-hash 护着）。
+fn conflict_path(path: &str, content_hash: &str) -> String {
+    let p = Path::new(path);
+    let stem = p.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+    let ext = p.extension().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+    let dir = p.parent().map(|d| format!("{}/", d.to_string_lossy())).unwrap_or_default();
+    if ext.is_empty() { format!("{dir}{stem}-本机冲突-{}", &content_hash[..12]) }
+    else { format!("{dir}{stem}-本机冲突-{}.{ext}", &content_hash[..12]) }
+}
+
+/// 单篇上传。Err(true)=远端已被别处改过（服务器 409），Err(false)=网络/服务器错误。
+async fn upload_doc(
+    client: &reqwest::Client, server: &str, rtoken: &str,
+    path: &str, source: &str, base: Option<&str>,
+) -> Result<(), bool> {
+    let mut req = client.put(format!("{server}/doc"))
+        .query(&[("path", path)])
+        .header("x-litmus-token", rtoken)
+        .header("content-type", "text/markdown; charset=utf-8");
+    // x-base-hash：上次同步时远端的内容哈希。远端已被别的设备改过就 409，交回现内容。
+    // 新增的本机文件给哨兵值：远端真有同名（没见过）就 409 走冲突，绝不盲盖。
+    if let Some(b) = base { req = req.header("x-base-hash", b); }
+    match req.body(source.to_string()).send().await {
+        Ok(resp) if resp.status() == StatusCode::CONFLICT => Err(true),
+        Ok(resp) => resp.error_for_status().map(|_| ()).map_err(|_| false),
+        Err(_) => Err(false),
+    }
+}
+
+/// 单篇推送：0=本机没动，1=已上传，2=失败，3=以本机冲突副本上传。
+pub(super) async fn push_one(
+    client: &reqwest::Client, server: &str, rtoken: &str, root: &Path,
+    path: &str, manifest: &std::collections::HashMap<String, String>,
+) -> (u8, u64) {
+    let bytes = match std::fs::read(root.join(path)) { Ok(b) => b, Err(_) => return (0, 0) };
+    let Ok(source) = std::str::from_utf8(&bytes) else { return (0, 0) };
+    let local = hash(&bytes);
+    let baseline_file = root.join(".litmus/local/remote-hashes").join(hash(format!("{server}\n{path}").as_bytes()));
+    let baseline = std::fs::read_to_string(&baseline_file).ok();
+    // 本机自我上次同步后没动过：不推（本机删除不推，绝不替远端删）
+    if baseline.as_deref() == Some(local.as_str()) { return (0, 0); }
+    // 主文档旁边还有没整理的「-远端冲突-」副本：说明上一轮两边都改过、冲突未决。
+    // 这时本机主版本不下手（哪怕远端看起来没变），一律按冲突另传，远端原文不动，
+    // 直到用户把副本整理掉。
+    let dest = root.join(path);
+    let has_unresolved = dest.parent().and_then(|d| std::fs::read_dir(d).ok())
+        .map(|rd| {
+            let prefix = format!("{}-远端冲突-", dest.file_stem().map(|s| s.to_string_lossy()).unwrap_or_default());
+            rd.flatten().any(|e| e.file_name().to_string_lossy().starts_with(&prefix))
+        })
+        .unwrap_or(false);
+    let mut target = path.to_string();
+    let mut base = baseline.clone().or_else(|| Some("litmus-push-new".into()));
+    let mut is_conflict = false;
+    if has_unresolved || (baseline.is_none() && manifest.contains_key(path)) {
+        // 从未拉过而远端已有同名：没见过的远端内容也绝不覆盖
+        target = conflict_path(path, &local);
+        base = None;
+        is_conflict = true;
+    }
+    for attempt in 0..2u8 {
+        match upload_doc(client, server, rtoken, &target, source, base.as_deref()).await {
+            Ok(()) => {
+                if !is_conflict {
+                    // 上传成功：基线记成刚推上去的内容，下次同步本机没动就不再推
+                    if let Some(dir) = baseline_file.parent() { let _ = std::fs::create_dir_all(dir); }
+                    let _ = std::fs::write(&baseline_file, &local);
+                }
+                return (if is_conflict { 3 } else { 1 }, bytes.len() as u64);
+            }
+            // 远端自我上次同步后也被改过：本机版本以冲突副本另传，远端原文不动
+            Err(true) if !is_conflict => {
+                target = conflict_path(path, &local);
+                base = None;
+                is_conflict = true;
+            }
+            // 冲突副本服务器上已有（上次传过、本地被删）：当作已同步，拉取会把带回来
+            Err(true) => return (3, bytes.len() as u64),
+            // 网络抖动重试一次
+            Err(false) if attempt == 0 => {}
+            Err(_) => return (2, 0),
+        }
+    }
+    (2, 0)
+}
+
 pub(super) fn save_fingerprint(root: &Path, server: &str, path: &str, remote: &str) -> Result<(), String> {
     let p = fingerprint_path(root, server, path);
     if let Some(d) = p.parent() { std::fs::create_dir_all(d).map_err(|e| e.to_string())?; }
@@ -161,6 +276,7 @@ pub(super) fn store(root: &Path, server: &str, path: &str, source: &str) -> Resu
 #[cfg(test)]
 mod tests {
     use super::*;
+    use axum::routing::put;
     use tower::ServiceExt;
 
     async fn request(st: &Arc<AppState>, method: &str, path: &str, body: Value) -> (StatusCode, Value) {
@@ -187,6 +303,10 @@ mod tests {
     async fn account_login_refresh_conflict_and_disconnect() {
         let content = Arc::new(Mutex::new("first".to_string()));
         let content2 = content.clone();
+        let store: Arc<Mutex<HashMap<String, String>>> = Arc::new(Mutex::new(HashMap::new()));
+        let store2 = store.clone();
+        let put_log: Arc<Mutex<Vec<(String, String, Option<String>)>>> = Arc::new(Mutex::new(Vec::new()));
+        let put_log2 = put_log.clone();
         let upstream = Router::new()
             .route("/litmus/auth/login", post(|Json(body): Json<Value>| async move {
                 if body["username"] == "alice" && body["password"] == "correct" {
@@ -199,9 +319,28 @@ mod tests {
             }))
             .route("/litmus/doc", get(move |Query(q): Query<HashMap<String, String>>| {
                 let content = content2.clone();
+                let store = store2.clone();
                 async move {
-                    assert_eq!(q["path"], "Notes/a.md");
-                    Json(json!({"source":*content.lock().unwrap()}))
+                    Json(json!({"source": if q["path"] == "Notes/a.md" { (*content.lock().unwrap()).clone() } else { store.lock().unwrap().get(&q["path"]).cloned().unwrap_or_default() }}))
+                }
+            }))
+            .route("/litmus/doc", put({
+                let content_put = content.clone();
+                let store_put = store.clone();
+                let put_log_put = put_log2.clone();
+                move |Query(q): Query<HashMap<String, String>>, h: HeaderMap, body: String| {
+                    async move {
+                        let base = h.get("x-base-hash").and_then(|v| v.to_str().ok()).map(String::from);
+                        let cur = if q["path"] == "Notes/a.md" { content_put.lock().unwrap().clone() } else { store_put.lock().unwrap().get(&q["path"]).cloned().unwrap_or_default() };
+                        if let Some(b) = &base {
+                            if kernel_core::Cas::hash_hex(cur.as_bytes()) != *b && cur != body {
+                                return (StatusCode::CONFLICT, Json(json!({"error":"changed elsewhere","conflict":true})));
+                            }
+                        }
+                        put_log_put.lock().unwrap().push((q["path"].clone(), body.clone(), base));
+                        store_put.lock().unwrap().insert(q["path"].clone(), body);
+                        (StatusCode::OK, Json(json!({"written":q["path"].clone()})))
+                    }
                 }
             }));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -292,6 +431,148 @@ mod tests {
         assert_eq!(store(root, "server-a", "Notes/a.md", "remote-a").unwrap(), 3);
         assert_eq!(store(root, "server-b", "Notes/a.md", "remote-b").unwrap(), 3);
         assert_eq!(std::fs::read_to_string(root.join("Notes/a.md")).unwrap(), "local");
+    }
+
+    #[test]
+    fn local_docs_walk_sorted_and_conflict_naming() {
+        let dir = tempfile::tempdir().unwrap(); let root = dir.path();
+        std::fs::create_dir_all(root.join("Notes/sub")).unwrap();
+        std::fs::create_dir_all(root.join("Notes/.hidden")).unwrap();
+        std::fs::write(root.join("Notes/x.md"), "x").unwrap();
+        std::fs::write(root.join("Notes/sub/y.md"), "y").unwrap();
+        std::fs::write(root.join("Notes/.hidden/z.md"), "z").unwrap();
+        std::fs::write(root.join("Notes/asset.png"), "png").unwrap();
+        std::fs::write(root.join("Outside.md"), "out").unwrap();
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(root.join("Outside.md"), root.join("Notes/link.md")).unwrap();
+        }
+        assert_eq!(local_docs(root), vec!["Notes/sub/y.md", "Notes/x.md"][..]);
+        assert_eq!(conflict_path("Notes/a.md", "abcdef1234567890ffff"), "Notes/a-本机冲突-abcdef123456.md");
+        assert_eq!(conflict_path("Notes/sub/note.html", "abcdef1234567890ffff"), "Notes/sub/note-本机冲突-abcdef123456.html");
+    }
+
+    // 服务器与真实 put_doc 同语义：带 x-base-hash 且远端内容已变 → 409；否则写入。
+    async fn push_upstream(
+        docs: Arc<Mutex<HashMap<String, String>>>,
+        puts: Arc<Mutex<Vec<(String, String, Option<String>)>>>,
+    ) -> String {
+        let docs2 = docs.clone();
+        let upstream = Router::new()
+            .route("/litmus/auth/login", post(|Json(_body): Json<Value>| async move {
+                Json(json!({"token":"remote-test-token"}))
+            }))
+            .route("/litmus/docs", get(move |h: HeaderMap| {
+                let docs = docs2.clone();
+                async move {
+                    assert_eq!(h["x-litmus-token"], "remote-test-token");
+                    let mut names: Vec<String> = docs.lock().unwrap().keys().cloned().collect();
+                    names.sort();
+                    Json(json!({"docs": names}))
+                }
+            }))
+            .route("/litmus/doc", get({
+                let docs_get = docs.clone();
+                move |Query(q): Query<HashMap<String, String>>| {
+                    async move {
+                        let source = docs_get.lock().unwrap().get(&q["path"]).cloned().unwrap_or_default();
+                        Json(json!({"source": source}))
+                    }
+                }
+            }))
+            .route("/litmus/doc", put({
+                let docs_put = docs.clone();
+                let puts_put = puts.clone();
+                move |Query(q): Query<HashMap<String, String>>, h: HeaderMap, body: String| {
+                    async move {
+                        let base = h.get("x-base-hash").and_then(|v| v.to_str().ok()).map(String::from);
+                        // 与真实 put_doc 一致：远端文件不存在时跳过 base 检查，直接写入
+                        let cur = docs_put.lock().unwrap().get(&q["path"]).cloned();
+                        if let (Some(b), Some(cur)) = (&base, &cur) {
+                            if kernel_core::Cas::hash_hex(cur.as_bytes()) != *b && *cur != body {
+                                return (StatusCode::CONFLICT, Json(json!({"error":"changed elsewhere","conflict":true})));
+                            }
+                        }
+                        puts_put.lock().unwrap().push((q["path"].clone(), body.clone(), base));
+                        docs_put.lock().unwrap().insert(q["path"].clone(), body);
+                        (StatusCode::OK, Json(json!({"written":q["path"].clone()})))
+                    }
+                }
+            }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let server = format!("http://{}/litmus", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, upstream).await.unwrap(); });
+        server
+    }
+
+    #[tokio::test]
+    async fn push_uploads_local_changes_and_never_overwrites_unseen_remote() {
+        let docs: Arc<Mutex<HashMap<String, String>>> = Arc::new(Mutex::new(HashMap::from([
+            ("Notes/a.md".into(), "server a".into()),
+            ("Notes/b.md".into(), "server b".into()),
+        ])));
+        let puts: Arc<Mutex<Vec<(String, String, Option<String>)>>> = Arc::new(Mutex::new(Vec::new()));
+        let server = push_upstream(docs.clone(), puts.clone()).await;
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("Notes")).unwrap();
+        std::fs::write(dir.path().join("Notes/a.md"), "local a").unwrap();
+        std::fs::write(dir.path().join("Notes/b.md"), "local b").unwrap();
+        std::fs::write(dir.path().join("Notes/new.md"), "brand new").unwrap();
+        let mut state = Arc::try_unwrap(build_state(Vault::init(dir.path(), "push-test").unwrap()).unwrap()).ok().unwrap();
+        state.desktop = true;
+        let st = Arc::new(state);
+        assert_eq!(request(&st, "POST", "/desktop/pull", json!({"server":server, "user":"alice", "pass":"x"})).await.0, StatusCode::OK);
+        let job = wait_pull(&st).await;
+        // a、b 从未拉过而远端已有同名 → 按冲突另传；new.md 远端没有 → 直接上传
+        assert_eq!(job["uploaded"], 3, "{job}");
+        assert_eq!(job["push_conflicts"], 2, "{job}");
+        assert_eq!(job["push_failed"], 0, "{job}");
+        {
+            let d = docs.lock().unwrap();
+            assert_eq!(d["Notes/a.md"], "server a", "远端原文不许被动过");
+            assert_eq!(d["Notes/b.md"], "server b", "远端原文不许被动过");
+            assert_eq!(d["Notes/new.md"], "brand new");
+            assert!(d.keys().any(|k| k.starts_with("Notes/a-本机冲突-") && d[k] == "local a"), "{:?}->{:?}", d.keys(), d);
+            assert!(d.keys().any(|k| k.starts_with("Notes/b-本机冲突-") && d[k] == "local b"));
+        }
+        // 第二轮：a、b 的冲突副本已在本地在拉取时落地（未整理）→ 本机主版本按冲突另传，
+        // 远端主文档不被换掉；new.md（远端没动过）→ 本机版本安全上传。
+        std::fs::write(dir.path().join("Notes/new.md"), "brand new v2").unwrap();
+        assert_eq!(request(&st, "POST", "/desktop/pull", json!({})).await.0, StatusCode::OK);
+        let job = wait_pull(&st).await;
+        assert_eq!(job["uploaded"], 3, "{job}");
+        assert_eq!(job["push_conflicts"], 2, "{job}");
+        {
+            let d = docs.lock().unwrap();
+            assert_eq!(d["Notes/a.md"], "server a", "冲突未整理时远端主文档不许被动过");
+            assert_eq!(d["Notes/b.md"], "server b");
+            assert_eq!(d["Notes/new.md"], "brand new v2");
+            // 「-远端冲突-」是本机产物，永不推到服务器
+            assert!(d.keys().all(|k| !k.contains("远端冲突")), "{:?}", d.keys());
+            assert!(d.keys().any(|k| k.starts_with("Notes/a-本机冲突-")));
+            // 双方版本都在：远端主文档 + 本机版副本在服务器；远端版副本在本机
+            assert!(d.values().any(|v| v == "local a"));
+            let notes = dir.path().join("Notes");
+            assert!(std::fs::read_dir(&notes).unwrap().flatten()
+                .any(|e| e.file_name().to_string_lossy().starts_with("a-远端冲突-")
+                    && std::fs::read_to_string(e.path()).unwrap() == "server a"), "远端版本必须在本机留着");
+        }
+        // 第三轮：两边都改 new.md（此前无冲突副本，走 base 检查）→ 远端 409 → 冲突另传；
+        // a、b 的冲突副本仍未整理，同样幂等重传
+        std::fs::write(dir.path().join("Notes/new.md"), "local edit on new").unwrap();
+        docs.lock().unwrap().insert("Notes/new.md".into(), "server edit".into());
+        assert_eq!(request(&st, "POST", "/desktop/pull", json!({})).await.0, StatusCode::OK);
+        let job = wait_pull(&st).await;
+        assert_eq!(job["push_conflicts"], 3, "{job}");
+        assert_eq!(docs.lock().unwrap()["Notes/new.md"], "server edit", "两边都改时远端原文不许被覆盖");
+        assert!(docs.lock().unwrap().keys().any(|k| k.starts_with("Notes/new-本机冲突-")));
+        // 第四轮：冲突未整理前，每次同步仍会幂等地把本机版本另传一份（远端原文始终不动）
+        assert_eq!(request(&st, "POST", "/desktop/pull", json!({})).await.0, StatusCode::OK);
+        let job = wait_pull(&st).await;
+        assert_eq!(job["uploaded"], 3, "{job}");
+        assert_eq!(job["push_conflicts"], 3, "{job}");
+        assert_eq!(docs.lock().unwrap()["Notes/new.md"], "server edit");
+        assert_eq!(docs.lock().unwrap()["Notes/a.md"], "server a");
     }
 
     #[test]

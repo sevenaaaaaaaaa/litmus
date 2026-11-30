@@ -25,6 +25,30 @@ pub fn path(root: &Path) -> PathBuf {
     root.join(crate::SIDECAR_DIR).join("secrets.json")
 }
 
+/// 解锁码功能的开关文件：.litmus/local/secrets-settings.json
+fn settings_path(root: &Path) -> PathBuf {
+    root.join(crate::SIDECAR_DIR).join("secrets-settings.json")
+}
+
+/// 解锁码（换设备用码/卡片）默认整个关掉：凭证照样加密，但界面不出现解锁码，
+/// 锁着时只给「清空重来」。要解锁码得在「凭证库」高级区手动开启。
+pub fn unlock_code_enabled(root: &Path) -> bool {
+    std::fs::read_to_string(settings_path(root))
+        .ok()
+        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+        .and_then(|v| v.get("unlock_code").and_then(|b| b.as_bool()))
+        .unwrap_or(false)
+}
+
+pub fn set_unlock_code_enabled(root: &Path, on: bool) -> Result<(), String> {
+    let p = settings_path(root);
+    if let Some(d) = p.parent() {
+        std::fs::create_dir_all(d).map_err(|e| e.to_string())?;
+    }
+    let body = serde_json::to_string_pretty(&json!({ "unlock_code": on })).map_err(|e| e.to_string())?;
+    std::fs::write(&p, body).map_err(|e| e.to_string())
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum Load {
     /// 没有文件或空
@@ -39,7 +63,7 @@ pub enum Load {
     Broken(String),
 }
 
-/// 状态给界面看：加密了没有、钥匙在哪、是不是锁着、解锁码多少位
+/// 状态给界面看：加密了没有、钥匙在哪、是不是锁着、解锁码多少位、解锁码功能开没开
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct State {
     pub encrypted: bool,
@@ -48,6 +72,8 @@ pub struct State {
     pub count: usize,
     /// 128（新）或 256（旧库）
     pub bits: u16,
+    /// 解锁码功能（码/卡片/升级）是否开启；默认关
+    pub unlock_code: bool,
 }
 
 fn now_ms() -> u64 {
@@ -311,7 +337,7 @@ pub fn load(root: &Path) -> Vec<Value> {
 /// 写回全部凭证（加密）。锁着时拒绝，免得把另一台设备的凭证冲掉。
 pub fn save(root: &Path, rows: &[Value]) -> Result<(), String> {
     match read(root) {
-        Load::Locked(_) => Err("凭证库是在另一台设备上加密的，这里打不开：上传在那台设备保存的解锁卡，或者粘贴解锁码".into()),
+        Load::Locked(_) => Err("凭证库是在另一台设备上加密的，这台设备打不开：可以在「凭证库」里清空重来（旧文件会留一份备份）；或开启解锁码功能后用码/卡片解开".into()),
         Load::Open(_, kid) => encrypt_rows(root, rows, Some(kid)),
         _ => encrypt_rows(root, rows, None),
     }
@@ -333,11 +359,12 @@ pub fn state(root: &Path) -> State {
         .and_then(|kid| read_material(&kid))
         .and_then(|(m, _)| match hex_only(&m).len() { 32 => Some(128u16), 64 => Some(256u16), _ => None })
         .unwrap_or(128);
+    let unlock_code = unlock_code_enabled(root);
     match read(root) {
-        Load::Empty => State { encrypted: true, locked: false, key: if std::env::var_os("LITMUS_SECRETS_KEY").is_some() { "env" } else if use_keychain() { "keychain" } else { "file" }, count: 0, bits },
-        Load::Plain(r) => State { encrypted: false, locked: false, key: "", count: r.len(), bits: 256 },
-        Load::Open(r, kid) => State { encrypted: true, locked: false, key: find_key(&kid).map(|x| x.1).unwrap_or("file"), count: r.len(), bits },
-        Load::Locked(_) | Load::Broken(_) => State { encrypted: true, locked: true, key: "", count: 0, bits },
+        Load::Empty => State { encrypted: true, locked: false, key: if std::env::var_os("LITMUS_SECRETS_KEY").is_some() { "env" } else if use_keychain() { "keychain" } else { "file" }, count: 0, bits, unlock_code },
+        Load::Plain(r) => State { encrypted: false, locked: false, key: "", count: r.len(), bits: 256, unlock_code },
+        Load::Open(r, kid) => State { encrypted: true, locked: false, key: find_key(&kid).map(|x| x.1).unwrap_or("file"), count: r.len(), bits, unlock_code },
+        Load::Locked(_) | Load::Broken(_) => State { encrypted: true, locked: true, key: "", count: 0, bits, unlock_code },
     }
 }
 
@@ -580,6 +607,28 @@ mod tests {
         reset(root).unwrap();
         assert_eq!(state(root).count, 0);
         assert!(!state(root).locked);
+    }
+
+    #[test]
+    fn unlock_code_feature_is_opt_in() {
+        let e = with_keys();
+        let root = e.vault.path();
+        // 默认关：state 带出 false，设置文件可以不存在
+        assert!(!std::path::Path::new(&settings_path(root)).exists());
+        assert!(!unlock_code_enabled(root));
+        assert!(!state(root).unlock_code);
+        put(root, "k", "v", "").unwrap();
+        assert!(!state(root).unlock_code, "存凭证不改变开关");
+        // 开 → 关：落盘并反映到 state
+        set_unlock_code_enabled(root, true).unwrap();
+        assert!(unlock_code_enabled(root));
+        assert!(state(root).unlock_code);
+        assert!(std::fs::read_to_string(settings_path(root)).unwrap().contains("true"));
+        set_unlock_code_enabled(root, false).unwrap();
+        assert!(!unlock_code_enabled(root));
+        assert!(!state(root).unlock_code);
+        // 开关不影响加密本身：凭证读回来还在
+        assert_eq!(get(root, "k").as_deref(), Some("v"));
     }
 
     #[test]

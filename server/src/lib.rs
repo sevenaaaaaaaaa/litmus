@@ -85,7 +85,7 @@ pub struct BackupJob {
 #[derive(Default)]
 pub struct PullJob {
     active: bool,
-    /// idle | content | done | error
+    /// idle | push | content | done | error
     phase: String,
     server: String,
     user: String,
@@ -96,6 +96,10 @@ pub struct PullJob {
     skipped: usize,
     failed: usize,
     conflicts: usize,
+    /// 推送阶段：本机改动已上传篇数（其中冲突另存 push_conflicts 篇）、失败篇数
+    uploaded: usize,
+    push_conflicts: usize,
+    push_failed: usize,
     bytes: u64,
     error: String,
     started: u64,
@@ -117,6 +121,9 @@ fn pull_json(j: &PullJob) -> Value {
         "skipped": j.skipped,
         "failed": j.failed,
         "conflicts": j.conflicts,
+        "uploaded": j.uploaded,
+        "push_conflicts": j.push_conflicts,
+        "push_failed": j.push_failed,
         "bytes": j.bytes,
         "error": j.error,
         "started": j.started,
@@ -395,6 +402,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/backup/run", post(backup_run))
         .route("/backup/status", get(backup_status))
         .route("/secrets", get(secrets_list).post(secrets_put).delete(secrets_delete))
+        .route("/secrets/settings", post(secrets_settings))
         .route("/secrets/recovery", get(secrets_recovery))
         .route("/secrets/unlock", post(secrets_unlock))
         .route("/secrets/card", post(secrets_card))
@@ -2231,6 +2239,23 @@ async fn secrets_put(State(st): State<Arc<AppState>>, h: HeaderMap, body: Bytes)
         }
     };
     Json(json!({ "ok": true, "count": out })).into_response()
+}
+
+/// POST /secrets/settings {unlock_code}：解锁码功能开关（默认关，高级用法手动开启）
+async fn secrets_settings(State(st): State<Arc<AppState>>, h: HeaderMap, body: Bytes) -> impl IntoResponse {
+    if let Err(e) = check_token(&st, &h) {
+        return e.into_response();
+    }
+    let req: Value = serde_json::from_slice(&body).unwrap_or(json!({}));
+    let on = req.get("unlock_code").and_then(|v| v.as_bool()).ok_or_else(|| "需要 unlock_code: true/false".to_string());
+    let root = { st.kernel.lock().unwrap().vault.root.clone() };
+    match on.and_then(|on| kernel_core::secrets::set_unlock_code_enabled(&root, on).map(|_| on)) {
+        Ok(on) => {
+            audit_log(&root.join(".litmus/local"), "secrets-settings", &json!({ "unlock_code": on }));
+            Json(kernel_core::secrets::state(&root)).into_response()
+        }
+        Err(e) => err(StatusCode::BAD_REQUEST, e).into_response(),
+    }
 }
 
 async fn secrets_delete(State(st): State<Arc<AppState>>, h: HeaderMap, Query(q): Query<HashMap<String, String>>) -> impl IntoResponse {
@@ -8573,7 +8598,7 @@ async fn desktop_pull(State(st): State<Arc<AppState>>, h: HeaderMap, body: Bytes
     let rtoken2 = rtoken.clone();
     let root2 = root.clone();
     reservation.1 = false;
-    tokio::spawn(async move { run_pull(st2, root2, client, server2, rtoken2, pending, manifest).await; });
+    tokio::spawn(async move { run_sync(st2, root2, client, server2, rtoken2, pending, manifest).await; });
 
     let snap = pull_json(&st.pull.lock().unwrap());
     Json(json!({
@@ -8652,7 +8677,7 @@ async fn desktop_pull_status(State(st): State<Arc<AppState>>, h: HeaderMap) -> i
 }
 
 /// 后台拉取正文：浅层优先、并发 8、单个失败重试一次，每 300 篇合入一次索引。
-async fn run_pull(
+async fn run_sync(
     st: Arc<AppState>,
     root: std::path::PathBuf,
     client: reqwest::Client,
@@ -8661,9 +8686,47 @@ async fn run_pull(
     docs: Vec<String>,
     manifest: std::collections::HashMap<String, String>,
 ) {
+    let manifest = std::sync::Arc::new(manifest);
+    // ① 推：本机改动先上服务器。推先于拉，冲突判定用同一份清单快照与基线：
+    //    远端没动 → 本机版本接替远端；两边都改过 → 本机版本以「本机冲突副本」另传，
+    //    远端原文不动，随后拉取再把远端版本存成本地冲突副本。绝不静默覆盖。
+    let locals = remote::local_docs(&root);
+    {
+        let mut j = st.pull.lock().unwrap();
+        j.phase = "push".into();
+        j.total = locals.len();
+    }
+    let mut pushing = futures_util::stream::iter(locals.into_iter().map(|path: String| {
+        let client = client.clone();
+        let server = server.clone();
+        let rtoken = rtoken.clone();
+        let root = root.clone();
+        let manifest = manifest.clone();
+        async move { remote::push_one(&client, &server, &rtoken, &root, &path, &manifest).await }
+    }))
+    .buffer_unordered(8);
+    while let Some((code, bytes)) = pushing.next().await {
+        {
+            let mut j = st.pull.lock().unwrap();
+            if j.cancel { break; }
+            j.done += 1;
+            match code {
+                1 => { j.uploaded += 1; j.bytes += bytes; }
+                3 => { j.uploaded += 1; j.push_conflicts += 1; }
+                2 => j.push_failed += 1,
+                _ => {}
+            }
+        }
+    }
+    // ② 拉：远端改动到本机（推完的篇目下轮指纹自愈，本轮直接跳过）
+    {
+        let mut j = st.pull.lock().unwrap();
+        j.done = 0;
+        j.total = docs.len();
+        j.phase = "content".into();
+    }
     // 先处理最近的（desktop_pull 已按远端 mtime 倒序）；并发 8 只受网络约束，不持内核锁。
     let ordered: Vec<String> = docs.into_iter().filter(|p| remote::valid_path(p)).collect();
-    let manifest = std::sync::Arc::new(manifest);
 
     let mut stream = futures_util::stream::iter(ordered.into_iter().map(|path| {
         let client = client.clone();
@@ -8702,11 +8765,14 @@ async fn run_pull(
     j.finished = now_secs();
     if j.cancel {
         j.phase = "cancelled".into();
-        if j.error.is_empty() { j.error = "已取消（已下载的内容保留）".into(); }
+        if j.error.is_empty() { j.error = "已取消（已同步的内容保留）".into(); }
     } else {
         j.phase = if j.pulled == 0 && j.failed > 0 { "error".into() } else { "done".into() };
         if j.error.is_empty() && j.failed > 0 {
             j.error = format!("{} 篇未能拉取（可点同步重试）", j.failed);
+        }
+        if j.error.is_empty() && j.push_failed > 0 {
+            j.error = format!("{} 篇本机改动未能上传（可点同步重试）", j.push_failed);
         }
     }
     let snap = pull_json(&j);
