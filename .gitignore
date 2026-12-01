@@ -37,3 +37,6 @@ kb/
 /litmus-firefox.xpi
 *.xpi
 dist/
+
+# Mimosa security-scan local state (session hooks, finding ledger; never on GitHub)
+.mimosa/
