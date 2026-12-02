@@ -48,17 +48,18 @@ lint：无专门配置（可用 `cargo clippy`）。
 
 ## 部署方式
 
-- **服务端**：宝塔服务器 `root@172.96.253.73`（SSH 端口 `28766`），目录 `/www/wwwroot/litmus`，systemd 服务 `litmus` 监听 `127.0.0.1:7700`，Apache 以 `Alias/ProxyPass /litmus` 挂到 https://nownexts.com/litmus/ （`deploy/litmus.conf`）。
-  - **唯一入口（双轨）**：`./deploy/deploy.sh [-m "提交信息"] [--skip-build] [--server-only] [--dry-run]`
-    - GitHub 轨（公开仓库，只放干净代码）：gitleaks 扫描暂存区 → `git add -A`（`.gitignore` 已排除 keystore、签名口令、`server-kb/`、`.deploy-ssh/` 等）→ commit → `git push origin main`；无变更则跳过 commit
-    - 服务器轨：从工作区 rsync 源码到 `/www/wwwroot/litmus/src/`（沿用旧排除项与 `--delete`，另排除 `*.keystore`、`desktop/android-signing.properties`）→ 服务器 cargo build → 重启 systemd
-    - `--server-only` 跳过 git；`--dry-run` 只做 `rsync -n` 预演，不提交/推送/构建/重启
+- **服务端**：家里飞牛 NAS（Debian 12, x86_64），Tailscale 地址 `100.98.241.72`（主机名 `nas`），SSH `agent@…:22` + 部署密钥 `.deploy-ssh/nas_ed25519`（agent 有 NOPASSWD sudo）。目录 `/www/wwwroot/litmus`（`bin/` + `src/` + `kb/`），systemd 服务 `litmus` 监听 `127.0.0.1:7700`；对外经 **Cloudflare Tunnel**（NAS 上 cloudflared → `127.0.0.1:18080` 反代）挂到 https://nownexts.com/litmus/ 。前提：本机 Tailscale 在线。
+  - **唯一入口（双轨）**：`./deploy/deploy.sh (-m "提交信息") (--prebuilt <musl二进制> | --fetch-ci | --skip-bin) [--server-only] [--dry-run]`
+    - GitHub 轨（公开仓库，只放干净代码）：gitleaks 扫描 → `git add -A`（`.gitignore` 已排除 keystore、签名口令、`server-kb/`、`.deploy-ssh/`、`.mimosa/` 等）→ commit → `git push origin main`；无变更则跳过 commit
+    - 服务器轨：rsync 工作区到 NAS `src/`（`--delete`，排除 `/kb`、`server-kb`、`.litmus/local`、`.mimosa` 等）→ 安装 musl 静态二进制 → sudo 重启 systemd
+    - **NAS 上不编译**（旧服务器曾因 2G 内存 cargo OOM 弃生产编译；NAS 也没装 Rust）：二进制三选一 `--prebuilt`（本机 musl 产物）、`--fetch-ci`（取 GitHub Actions server.yml 最近成功 run 的 `litmus-linux-x86_64-musl` 产物）、`--skip-bin`（不动二进制）
+    - `--server-only` 跳过 git；`--dry-run` 只做 `rsync -n` 预演，不提交/推送/上传/重启
     - 只允许从 `main` 部署（含 `--server-only`）；其他分支直接拒绝，`--dry-run` 仅告警
-    - 仓库根 `ops/` 不进 `src/`（rsync `--exclude '/ops'`），单独同步到 `/www/ops/litmus/`（见「开发工具 vs 使用工具」）
+    - 仓库根 `ops/` 不进 `src/`（rsync `--exclude '/ops'`），单独同步到 NAS `/www/ops/litmus/`（见「开发工具 vs 使用工具」）
   - 本地 `.git/hooks/pre-commit` 会跑 gitleaks，发现密钥即阻止提交
   - Android 签名口令：环境变量 `TAURI_KEYSTORE_PASSWORD` / `TAURI_KEY_PASSWORD`，或 gitignored 的 `desktop/android-signing.properties`；keystore `desktop/litmus-release.keystore` 仅本地保存（已移出 git 跟踪）
-  - 服务器上自更新：`/www/wwwroot/litmus/update.sh`（从 GitHub `main` 拉取 → 构建 → 重启）
-  - 备选：`deploy/native.sh`；推荐用 CI `server.yml` 产出的 musl 静态二进制替换 `bin/litmus`，避免生产机 cargo OOM。
+  - 旧服务器遗留脚本 `/www/wwwroot/litmus/update.sh`（拉 GitHub 构建）在 NAS 上无 cargo **不可用**；NAS 升级一律走 `deploy.sh --fetch-ci`
+  - 历史源站：宝塔服务器 `root@172.96.253.73:28766`（2026-11 前），已由 NAS 接替；`deploy/native.sh`、`deploy/litmus.conf`（Apache）为旧路线存档
 - **桌面发版**：每日构建用 `scripts/daily-release.sh`（Nightly，见下文）；正式版用 `scripts/release.sh X.Y.0`。推 `v*` / `nightly` tag 触发 `.github/workflows/desktop.yml`（Windows/Linux 产物 + `latest.json` → GitHub Release，可选同步 R2）；macOS 因 runner 不可用改由本地构建（DMG 由 `release.sh`/`daily-release.sh` 上传，更新归档与 darwin 条目用 `release.sh --updater-only` 补）。Android 需手动构建上传。详见 `.cursor/rules/release.mds`。
 - CI：`kernel.yml`、`server.yml` 在 push `main` 时触发（server 限相关路径），`desktop.yml` 由 tag 或手动触发。
 
