@@ -46,7 +46,16 @@ def default_provider() -> dict:
 
 def cfg() -> dict:
     fn = _provider or default_provider
-    c = fn() or {}
+    c = dict(fn() or {})
+    from .openflow_sdk import resolve_ai_proxy_config
+
+    proxy = resolve_ai_proxy_config("conflow-bridge")
+    if proxy and (not c.get("api_key") or os.environ.get("OPENFLOW_AI_PROXY_URL")):
+        c["endpoint"] = proxy["url"]
+        c["base_url"] = proxy["url"]
+        c["api_key"] = proxy["token"]
+        c["extra_headers"] = dict(proxy["headers"])
+        c["via_openflow_proxy"] = True
     c.setdefault("base_url", "https://open.bigmodel.cn/api/paas/v4")
     c.setdefault("model", "glm-4.7")
     c.setdefault("max_tokens", 8192)
@@ -60,22 +69,24 @@ def available() -> bool:
 def info() -> dict:
     c = cfg()
     return {"llm_configured": bool(c.get("api_key")), "llm_base_url": c.get("base_url"),
-            "llm_model": c.get("model"), "vision": bool(c.get("vision"))}
+            "llm_model": c.get("model"), "vision": bool(c.get("vision")),
+            "via_openflow_proxy": bool(c.get("via_openflow_proxy"))}
 
 
 def chat(messages: list[dict], temperature: float = 0.4, max_tokens: int | None = None) -> str:
     c = cfg()
     if not c.get("api_key"):
         raise RuntimeError(
-            "LLM 未配置：设 CONFLOW_LLM_API_KEY（或写入 ~/.conflow/config.json，"
-            "服务端在管理后台「系统配置」填写）")
+            "LLM 未配置：设 CONFLOW_LLM_API_KEY（或配置 OPENFLOW_BASE_URL + OPENFLOW_BRIDGE_SECRET 走 OpenFlow AI Gateway，"
+            "或写入 ~/.conflow/config.json）")
     body = json.dumps({"model": c.get("model"), "messages": messages,
                        "temperature": temperature,
                        "max_tokens": max_tokens or int(c.get("max_tokens") or 8192)}).encode()
-    req = urllib.request.Request(
-        c["base_url"].rstrip("/") + "/chat/completions", data=body,
-        headers={"Content-Type": "application/json",
-                 "Authorization": f"Bearer {c['api_key']}"})
+    endpoint = str(c.get("endpoint") or (c["base_url"].rstrip("/") + "/chat/completions"))
+    headers = {"Content-Type": "application/json", "Authorization": f"Bearer {c['api_key']}"}
+    if isinstance(c.get("extra_headers"), dict):
+        headers.update(c["extra_headers"])
+    req = urllib.request.Request(endpoint, data=body, headers=headers)
     with urllib.request.urlopen(req, timeout=300) as resp:
         data = json.loads(resp.read())
     return data["choices"][0]["message"]["content"]

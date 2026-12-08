@@ -149,7 +149,73 @@ fn err(code: StatusCode, msg: impl std::fmt::Display) -> (StatusCode, Json<Value
     (code, Json(json!({ "error": msg.to_string() })))
 }
 
+/// 校验 OpenFlow Platform v3 ForwardAuth HMAC-SHA256 签名头（对齐 `lib/FamilyBridge.php`）
+fn verify_openflow_forward_auth(headers: &HeaderMap) -> bool {
+    let secret = std::env::var("OPENFLOW_BRIDGE_SECRET")
+        .or_else(|_| std::env::var("OF_BRIDGE_SECRET"))
+        .unwrap_or_default();
+    let secret = secret.trim();
+    if secret.is_empty() {
+        return false;
+    }
+    let get = |k: &str| -> &str {
+        headers.get(k).and_then(|v| v.to_str().ok()).unwrap_or("").trim()
+    };
+    let ts_str = get("x-openflow-timestamp");
+    let sig = get("x-openflow-signature");
+    let Ok(ts) = ts_str.parse::<i64>() else {
+        return false;
+    };
+    let now = now_secs() as i64;
+    if (now - ts).abs() > 300 || !sig.starts_with("sha256=") {
+        return false;
+    }
+    let canonical = format!(
+        "{}\n{}\n{}\n{}\n{}",
+        ts_str,
+        get("x-openflow-actor-type"),
+        get("x-openflow-actor-id"),
+        get("x-openflow-role"),
+        get("x-openflow-tenant")
+    );
+    // RFC 2104 HMAC-SHA256（复用现有 sha2 + hex 依赖，零新增 crate）
+    use sha2::{Digest, Sha256};
+    let mut key_block = [0u8; 64];
+    let key_bytes = secret.as_bytes();
+    if key_bytes.len() > 64 {
+        let digest = Sha256::digest(key_bytes);
+        key_block[..32].copy_from_slice(&digest);
+    } else {
+        key_block[..key_bytes.len()].copy_from_slice(key_bytes);
+    }
+    let mut ipad = [0x36u8; 64];
+    let mut opad = [0x5cu8; 64];
+    for i in 0..64 {
+        ipad[i] ^= key_block[i];
+        opad[i] ^= key_block[i];
+    }
+    let mut inner = Sha256::new();
+    inner.update(ipad);
+    inner.update(canonical.as_bytes());
+    let inner_hash = inner.finalize();
+    let mut outer = Sha256::new();
+    outer.update(opad);
+    outer.update(inner_hash);
+    let expected = format!("sha256={}", hex::encode(outer.finalize()));
+    if expected.len() != sig.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (a, b) in expected.as_bytes().iter().zip(sig.as_bytes()) {
+        diff |= a ^ b;
+    }
+    diff == 0
+}
+
 fn check_token(state: &AppState, headers: &HeaderMap) -> Result<(), (StatusCode, Json<Value>)> {
+    if verify_openflow_forward_auth(headers) {
+        return Ok(());
+    }
     let provided = headers
         .get("authorization")
         .and_then(|v| v.to_str().ok())
