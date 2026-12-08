@@ -1536,6 +1536,273 @@ pub async fn publish(State(st): State<Arc<AppState>>, h: HeaderMap, body: Bytes)
     }
 }
 
+// ═══════════ OpenFlow Platform v3 连接器配对（connector-litmus）═══════════
+
+fn percent_decode(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let Ok(hex_str) = std::str::from_utf8(&bytes[i + 1..i + 3]) {
+                if let Ok(val) = u8::from_str_radix(hex_str, 16) {
+                    out.push(val);
+                    i += 3;
+                    continue;
+                }
+            }
+        }
+        if bytes[i] == b'+' {
+            out.push(b' ');
+        } else {
+            out.push(bytes[i]);
+        }
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// 解析 `litmus://connect?site=<url>&code=<ofp_...>` 深链
+pub fn parse_openflow_deep_link(uri: &str) -> Result<(String, String), String> {
+    let trimmed = uri.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    if !lower.starts_with("litmus://connect") {
+        return Err("深链协议必须是 litmus://connect".into());
+    }
+    let query = trimmed.split_once('?').map(|(_, q)| q).unwrap_or("");
+    let mut site = String::new();
+    let mut code = String::new();
+    for pair in query.split('&') {
+        if let Some((k, v)) = pair.split_once('=') {
+            match k.trim() {
+                "site" => site = percent_decode(v.trim()),
+                "code" => code = percent_decode(v.trim()),
+                _ => {}
+            }
+        }
+    }
+    let site = site.trim().trim_end_matches('/').to_string();
+    let code = code.trim().to_string();
+    if !(site.starts_with("http://") || site.starts_with("https://")) {
+        return Err("缺少有效的 OpenFlow 站点地址（http:// 或 https://）".into());
+    }
+    if !code.starts_with("ofp_") || code.len() < 8 {
+        return Err("缺少有效的 60 秒配对码（应以 ofp_ 开头）".into());
+    }
+    Ok((site, code))
+}
+
+fn openflow_link_path(root: &Path) -> std::path::PathBuf {
+    root.join(".litmus/local").join("openflow-link.json")
+}
+
+fn load_openflow_link(root: &Path) -> Option<Value> {
+    let raw = std::fs::read_to_string(openflow_link_path(root)).ok()?;
+    let v: Value = serde_json::from_str(&raw).ok()?;
+    v.is_object().then_some(v)
+}
+
+fn save_openflow_link(root: &Path, link: &Value) -> Result<(), String> {
+    let dir = root.join(".litmus/local");
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let path = openflow_link_path(root);
+    let data = serde_json::to_vec_pretty(link).map_err(|e| e.to_string())?;
+    std::fs::write(&path, data).map_err(|e| e.to_string())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+    }
+    Ok(())
+}
+
+fn unwrap_plugin_envelope(v: &Value) -> Value {
+    if let Some(d) = v.get("data") {
+        if d.is_object() {
+            return d.clone();
+        }
+    }
+    v.clone()
+}
+
+pub fn openflow_pair_redeem_blocking(root: &Path, site: &str, code: &str, device: &str) -> Result<Value, String> {
+    let base = site.trim().trim_end_matches('/');
+    if !(base.starts_with("http://") || base.starts_with("https://")) {
+        return Err("站点地址必须以 http:// 或 https:// 开头".into());
+    }
+    let code = code.trim();
+    if !code.starts_with("ofp_") {
+        return Err("配对码格式无效（需以 ofp_ 开头）".into());
+    }
+    let dev = if device.trim().is_empty() { "Litmus Desktop" } else { device.trim() };
+    let url = format!("{base}/api/plugin/connector-litmus/pair/redeem");
+    let resp = http()?
+        .post(&url)
+        .json(&json!({ "code": code, "device": dev }))
+        .send()
+        .map_err(|e| format!("无法连接 OpenFlow：{e}"))?;
+    let status = resp.status();
+    let raw: Value = resp.json().unwrap_or_else(|_| json!({}));
+    if !status.is_success() || raw.get("ok") == Some(&Value::Bool(false)) {
+        let msg = raw["error"].as_str().unwrap_or("配对码无效或已过期");
+        return Err(format!("OpenFlow 配对失败（HTTP {}）：{msg}", status.as_u16()));
+    }
+    let data = unwrap_plugin_envelope(&raw);
+    let token = data["token"].as_str().unwrap_or("").trim().to_string();
+    if !token.starts_with("ofc_") {
+        return Err("OpenFlow 未返回有效的持久 PAT 凭据（ofc_*）".into());
+    }
+    let site_url = data["site_url"].as_str().filter(|s| !s.is_empty()).unwrap_or(base).trim_end_matches('/').to_string();
+    let admin_url = data["admin_url"].as_str().filter(|s| !s.is_empty()).map(String::from).unwrap_or_else(|| format!("{site_url}/today"));
+    let api_base = data["api_base"].as_str().filter(|s| !s.is_empty()).map(String::from).unwrap_or_else(|| format!("{site_url}/api"));
+    let mcp_url = data["mcp_url"].as_str().filter(|s| !s.is_empty()).map(String::from).unwrap_or_else(|| format!("{site_url}/mcp-server.php"));
+    let stored = json!({
+        "plugin_id": "connector-litmus",
+        "site_url": site_url,
+        "admin_url": admin_url,
+        "api_base": api_base,
+        "mcp_url": mcp_url,
+        "token": token,
+        "token_id": data["token_id"].as_str().unwrap_or(""),
+        "scopes": data["scopes"].clone(),
+        "actor": data["actor"].clone(),
+        "device": dev,
+        "paired_at": now_secs(),
+    });
+    save_openflow_link(root, &stored)?;
+    Ok(json!({
+        "ok": true,
+        "linked": true,
+        "site_url": stored["site_url"],
+        "admin_url": stored["admin_url"],
+        "api_base": stored["api_base"],
+        "mcp_url": stored["mcp_url"],
+        "token_id": stored["token_id"],
+        "scopes": stored["scopes"],
+        "actor": stored["actor"],
+        "device": stored["device"],
+        "paired_at": stored["paired_at"],
+    }))
+}
+
+pub fn openflow_status_blocking(root: &Path) -> Result<Value, String> {
+    let Some(link) = load_openflow_link(root) else {
+        return Ok(json!({ "linked": false, "connected": false }));
+    };
+    let site = link["site_url"].as_str().unwrap_or("").trim_end_matches('/');
+    let token = link["token"].as_str().unwrap_or("").trim();
+    if site.is_empty() || token.is_empty() {
+        return Ok(json!({ "linked": false, "connected": false }));
+    }
+    let url = format!("{site}/api/plugin/connector-litmus/status");
+    let resp = match http()?.get(&url).bearer_auth(token).send() {
+        Ok(r) => r,
+        Err(e) => {
+            return Ok(json!({
+                "linked": true,
+                "connected": false,
+                "site_url": site,
+                "admin_url": link["admin_url"],
+                "device": link["device"],
+                "error": format!("连接失败：{e}"),
+            }));
+        }
+    };
+    let code = resp.status().as_u16();
+    let raw: Value = resp.json().unwrap_or_else(|_| json!({}));
+    if code == 401 || code == 403 {
+        return Ok(json!({
+            "linked": true,
+            "connected": false,
+            "revoked": true,
+            "site_url": site,
+            "admin_url": link["admin_url"],
+            "device": link["device"],
+            "error": raw["error"].as_str().unwrap_or("OpenFlow 凭据已失效或被撤销"),
+        }));
+    }
+    if !(200..300).contains(&code) {
+        return Ok(json!({
+            "linked": true,
+            "connected": false,
+            "site_url": site,
+            "device": link["device"],
+            "error": format!("HTTP {code}"),
+        }));
+    }
+    let data = unwrap_plugin_envelope(&raw);
+    Ok(json!({
+        "linked": true,
+        "connected": data["connected"].as_bool().unwrap_or(true),
+        "site_name": data["site_name"].as_str().unwrap_or("OpenFlow"),
+        "site_url": data["site_url"].as_str().unwrap_or(site),
+        "admin_url": data["admin_url"].as_str().unwrap_or(link["admin_url"].as_str().unwrap_or("")),
+        "api_base": link["api_base"],
+        "mcp_url": link["mcp_url"],
+        "device": data["device"].as_str().unwrap_or(link["device"].as_str().unwrap_or("Litmus")),
+        "actor": data["actor"],
+        "scopes": data["scopes"],
+    }))
+}
+
+/// POST /connectors/openflow/pair { deep_link? | site, code, device? }
+pub async fn openflow_pair(State(st): State<Arc<AppState>>, h: HeaderMap, body: Bytes) -> impl IntoResponse {
+    if let Err(e) = check_token(&st, &h) {
+        return e.into_response();
+    }
+    let req: Value = serde_json::from_slice(&body).unwrap_or(json!({}));
+    let (site, code) = if let Some(dl) = req["deep_link"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+        match parse_openflow_deep_link(dl) {
+            Ok(pair) => pair,
+            Err(e) => return err(StatusCode::BAD_REQUEST, e).into_response(),
+        }
+    } else {
+        (
+            req["site"].as_str().unwrap_or("").trim().to_string(),
+            req["code"].as_str().unwrap_or("").trim().to_string(),
+        )
+    };
+    let device = req["device"].as_str().unwrap_or("Litmus Desktop").to_string();
+    let root = st.kernel.lock().unwrap().vault.root.clone();
+    let root2 = root.clone();
+    match tokio::task::spawn_blocking(move || openflow_pair_redeem_blocking(&root2, &site, &code, &device))
+        .await
+        .unwrap_or_else(|e| Err(e.to_string()))
+    {
+        Ok(v) => {
+            audit_log(&root.join(".litmus/local"), "openflow-pair", &json!({ "site_url": v["site_url"], "device": v["device"] }));
+            Json(v).into_response()
+        }
+        Err(e) => err(StatusCode::BAD_GATEWAY, e).into_response(),
+    }
+}
+
+/// GET /connectors/openflow/status：查询并实时验活已关联的 OpenFlow 后台连接
+pub async fn openflow_status(State(st): State<Arc<AppState>>, h: HeaderMap) -> impl IntoResponse {
+    if let Err(e) = check_token(&st, &h) {
+        return e.into_response();
+    }
+    let root = st.kernel.lock().unwrap().vault.root.clone();
+    match tokio::task::spawn_blocking(move || openflow_status_blocking(&root))
+        .await
+        .unwrap_or_else(|e| Err(e.to_string()))
+    {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, e).into_response(),
+    }
+}
+
+/// POST /connectors/openflow/disconnect：解除本地 OpenFlow 关联凭据
+pub async fn openflow_disconnect(State(st): State<Arc<AppState>>, h: HeaderMap) -> impl IntoResponse {
+    if let Err(e) = check_token(&st, &h) {
+        return e.into_response();
+    }
+    let root = st.kernel.lock().unwrap().vault.root.clone();
+    let _ = std::fs::remove_file(openflow_link_path(&root));
+    audit_log(&root.join(".litmus/local"), "openflow-disconnect", &json!({}));
+    Json(json!({ "ok": true, "linked": false })).into_response()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1597,5 +1864,102 @@ mod tests {
     fn times_parse() {
         assert_eq!(parse_time("1970-01-02T00:00:00Z"), 86_400);
         assert_eq!(ymd(parse_time("2026-10-27T08:00:00.000Z")), "2026-10-27");
+    }
+
+    #[test]
+    fn openflow_deep_link_parse() {
+        let (site, code) = parse_openflow_deep_link(
+            "litmus://connect?site=https%3A%2F%2Fnownexts.com%2F&code=ofp_1234567890abcdef",
+        )
+        .unwrap();
+        assert_eq!(site, "https://nownexts.com");
+        assert_eq!(code, "ofp_1234567890abcdef");
+        assert!(parse_openflow_deep_link("https://nownexts.com?code=ofp_12345678").is_err());
+        assert!(parse_openflow_deep_link("litmus://connect?site=https://nownexts.com&code=bad_123").is_err());
+    }
+
+    #[test]
+    fn openflow_pair_and_status_roundtrip() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let site = format!("http://{addr}");
+        let site_srv = site.clone();
+
+        let srv = std::thread::spawn(move || {
+            for idx in 0..3 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                let (status, body) = if req.starts_with("POST /api/plugin/connector-litmus/pair/redeem") {
+                    assert!(req.contains("ofp_litmus_test_123456"));
+                    (
+                        "200 OK",
+                        json!({
+                            "ok": true,
+                            "data": {
+                                "token": "ofc_test_00001111",
+                                "token_id": "tok_lit01",
+                                "scopes": ["admin.link", "kb.read", "content.draft"],
+                                "actor": { "id": "admin:seveno", "role": "admin" },
+                                "site_url": site_srv,
+                                "admin_url": format!("{site_srv}/today"),
+                                "api_base": format!("{site_srv}/api"),
+                                "mcp_url": format!("{site_srv}/mcp-server.php"),
+                            }
+                        })
+                        .to_string(),
+                    )
+                } else if req.starts_with("GET /api/plugin/connector-litmus/status") && idx == 1 {
+                    assert!(req.to_ascii_lowercase().contains("authorization: bearer ofc_test_00001111"));
+                    (
+                        "200 OK",
+                        json!({
+                            "ok": true,
+                            "data": {
+                                "connected": true,
+                                "site_name": "OpenFlow Test",
+                                "site_url": site_srv,
+                                "admin_url": format!("{site_srv}/today"),
+                                "device": "Litmus Test Mac",
+                                "scopes": ["admin.link", "kb.read"],
+                            }
+                        })
+                        .to_string(),
+                    )
+                } else {
+                    (
+                        "401 Unauthorized",
+                        json!({ "ok": false, "error": "无效或已撤销的 Litmus 凭据" }).to_string(),
+                    )
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        });
+
+        let tmp = tempfile::tempdir().unwrap();
+        let paired = openflow_pair_redeem_blocking(tmp.path(), &site, "ofp_litmus_test_123456", "Litmus Test Mac").unwrap();
+        assert_eq!(paired["linked"], true);
+        assert_eq!(paired["token_id"], "tok_lit01");
+        assert!(paired.get("token").is_none(), "HTTP 响应不应明文回传 PAT");
+
+        let st_ok = openflow_status_blocking(tmp.path()).unwrap();
+        assert_eq!(st_ok["linked"], true);
+        assert_eq!(st_ok["connected"], true);
+        assert_eq!(st_ok["site_name"], "OpenFlow Test");
+
+        let st_revoked = openflow_status_blocking(tmp.path()).unwrap();
+        assert_eq!(st_revoked["linked"], true);
+        assert_eq!(st_revoked["connected"], false);
+        assert_eq!(st_revoked["revoked"], true);
+
+        srv.join().unwrap();
     }
 }
