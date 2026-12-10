@@ -5172,6 +5172,21 @@ async function pollRemotePull(){
     remotePullTimer = setTimeout(pollRemotePull, 4000);
   }
 }
+/* 远端地址前面挂着登录页 / 验证码时：Litmus 不自动打开、也不把那一页显示在这里，只给两个手动备选。 */
+function showManualVerify(url){
+  let box = $('ac-manual');
+  if (!box){ box = document.createElement('div'); box.id = 'ac-manual'; box.className = 'hint'; const err = $('ac-error'); if (err) err.insertAdjacentElement('afterend', box); }
+  const u = String(url || '').trim();
+  box.innerHTML = '<p style="margin:6px 0 0">这个地址前面有登录页或验证码拦截。Litmus 不会自动打开它，也不会把那一页显示在这里——要处理就自己去浏览器里打开，或者换一个没被拦的地址。</p>' +
+    '<div class="acts"><button type="button" class="btn" id="ac-open">我自己到浏览器里打开</button><button type="button" class="btn" id="ac-kb">改用 kb.nownexts.com</button></div>';
+  const open = $('ac-open'), kb = $('ac-kb');
+  if (open) open.onclick = () => {
+    if (!u) return;
+    if (DESK){ window.__TAURI_INTERNALS__.invoke('desktop_open_path', {p:u}).catch(() => window.open(u, '_blank', 'noopener')); }
+    else window.open(u, '_blank', 'noopener');
+  };
+  if (kb) kb.onclick = () => { const s = $('ac-server'); if (s){ s.disabled = false; s.value = 'https://kb.nownexts.com'; s.focus(); } };
+}
 async function openAccount(){
   if (!APP){ await openVaults(); return; }
   const box = openPanel('登录与同步', '<p class="hint">正在读取账户…</p>');
@@ -5207,7 +5222,12 @@ async function openAccount(){
         remoteAccount = {connected:true, token_saved:result.token_saved !== false, server:result.server, user:result.user};
         pollRemotePull();
       } catch(x){
-        if (error.isConnected){ error.textContent = x.message || String(x); go.disabled = false; }
+        if (error.isConnected){
+          error.textContent = x.message || String(x);
+          const d = x && x.data;
+          if (d && d.kind === 'web_page') showManualVerify(d.open_url || ($('ac-server') ? $('ac-server').value.trim() : ''));
+          go.disabled = false;
+        }
       }
     };
     if ($('ac-out')) $('ac-out').onclick = async () => {

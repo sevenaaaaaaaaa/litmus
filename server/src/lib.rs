@@ -8418,27 +8418,86 @@ async fn desktop_terminal(State(st): State<Arc<AppState>>, h: HeaderMap, body: B
     }
 }
 
-/// 读取并解析 JSON 响应体，失败时给出可诊断的上下文（状态/类型/编码/长度/开头片段）。
-/// reqwest 的 `.json()` 只会抛「error decoding response body」，把真实原因藏起来。
-async fn read_json(resp: reqwest::Response, what: &str) -> Result<Value, String> {
+/// 远端没给数据时的失败原因。`web_page` = 远端返回的是一页网页（登录页 / 验证码 / WAF 挑战页）：
+/// 界面据此只给「手动去浏览器打开」的备选——Litmus 自己不打开，也绝不把网页内容显示出来。
+#[derive(Debug, Clone)]
+struct RemoteFail {
+    msg: String,
+    web_page: bool,
+}
+
+impl RemoteFail {
+    fn plain(msg: impl Into<String>) -> Self { Self { msg: msg.into(), web_page: false } }
+    fn web_page(msg: impl Into<String>) -> Self { Self { msg: msg.into(), web_page: true } }
+}
+
+/// 远端给的是网页而不是数据：登录页、验证码、WAF 挑战页都算。
+/// 只在 JSON 已经解析失败之后调用，避免把正常响应里的中文误判成网页。
+fn looks_like_web_page(ct: &str, bytes: &[u8]) -> bool {
+    let ct = ct.to_ascii_lowercase();
+    if ct.contains("text/html") || ct.contains("application/xhtml") { return true; }
+    let head = String::from_utf8_lossy(&bytes[..bytes.len().min(2048)]).to_ascii_lowercase();
+    let t = head.trim_start();
+    if t.starts_with("<!doctype html") || t.starts_with("<html") { return true; }
+    ["captcha", "验证码", "turnstile", "challenge-platform", "cf-chl", "cf_chl", "人机"].iter().any(|m| head.contains(m))
+}
+
+/// 网页拦截时给用户的话：只说「是网页、被拦了」，一个字的网页内容都不带。
+fn web_page_msg(what: &str, status: impl std::fmt::Display, ct: &str) -> String {
+    format!(
+        "{what}：这个地址返回的是网页而不是数据（HTTP {status}，content-type: {ct}），多半是前面挂了登录页或验证码拦截。Litmus 不会自动打开它——需要的话自己到浏览器里打开这个地址处理，或换一个没被拦的地址。"
+    )
+}
+
+/// 远端失败 → 给界面的回应；网页拦截时带上 kind / open_url，界面据此给手动备选。
+fn remote_fail(f: RemoteFail, server: &str) -> (StatusCode, Json<Value>) {
+    if f.web_page {
+        (StatusCode::BAD_GATEWAY, Json(json!({ "error": f.msg, "kind": "web_page", "open_url": server })))
+    } else {
+        (StatusCode::BAD_GATEWAY, Json(json!({ "error": f.msg })))
+    }
+}
+
+#[cfg(test)]
+mod web_page_tests {
+    use super::*;
+
+    #[test]
+    fn 网页与验证码页认得出来且不带内容() {
+        let html = "<!doctype html><html><head><title>登录 | OpenFlow</title></head><body>请输入验证码</body></html>";
+        assert!(looks_like_web_page("text/html; charset=UTF-8", html.as_bytes()));
+        assert!(looks_like_web_page("", html.as_bytes()));
+        assert!(looks_like_web_page("text/plain", b"<html>login</html>"));
+        assert!(looks_like_web_page("text/plain", b"please solve the captcha"));
+        // 正常 JSON 不算网页
+        assert!(!looks_like_web_page("application/json", "{\"error\":\"用户名或密码错误\"}".as_bytes()));
+        // 报错文案里不出现网页内容
+        let msg = web_page_msg("登录", "403 Forbidden", "text/html");
+        assert!(msg.contains("网页"));
+        assert!(!msg.contains("请输入验证码"));
+    }
+}
+
+/// 读取并解析 JSON 响应体，失败时给出可诊断的上下文（状态/类型/长度）。
+/// 远端返回网页（登录页/验证码/挑战页）时只说是网页——响应体一个字节都不进界面。
+async fn read_json(resp: reqwest::Response, what: &str) -> Result<Value, RemoteFail> {
     let status = resp.status();
     let hdr = |n: &str| resp.headers().get(n).and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
     let ct = hdr("content-type");
-    let enc = hdr("content-encoding");
-    let cl = hdr("content-length");
-    let bytes = resp.bytes().await.map_err(|e| format!("读取{what}响应失败（HTTP {status}）：{e}"))?;
+    let bytes = resp.bytes().await.map_err(|e| RemoteFail::plain(format!("读取{what}响应失败（HTTP {status}）：{e}")))?;
     if bytes.is_empty() {
-        return Err(format!("{what}响应为空（HTTP {status}，content-type: {ct}）"));
+        return Err(RemoteFail::plain(format!("{what}响应为空（HTTP {status}，content-type: {ct}）")));
     }
     match serde_json::from_slice::<Value>(&bytes) {
         Ok(v) => Ok(v),
         Err(e) => {
-            let n = bytes.len().min(200);
-            let snip = String::from_utf8_lossy(&bytes[..n]).replace('\n', " ");
-            Err(format!(
-                "{what}响应不是合法 JSON（HTTP {status}，content-type: {ct}，encoding: {enc}，content-length: {cl}，实收 {} 字节）：{e}；开头：{snip}",
+            if looks_like_web_page(&ct, &bytes) {
+                return Err(RemoteFail::web_page(web_page_msg(what, status, &ct)));
+            }
+            Err(RemoteFail::plain(format!(
+                "{what}响应不是合法 JSON（HTTP {status}，content-type: {ct}，实收 {} 字节）：{e}",
                 bytes.len()
-            ))
+            )))
         }
     }
 }
@@ -8463,15 +8522,13 @@ fn docs_from_value(v: &Value) -> Vec<String> {
 
 /// 拉取文档列表，兼容不同版本/代理的响应形态：
 /// JSON（对象或数组）、NDJSON、纯文本路径行。全部失败才报错并附可诊断信息。
-async fn read_docs_list(resp: reqwest::Response) -> Result<Vec<String>, String> {
+async fn read_docs_list(resp: reqwest::Response) -> Result<Vec<String>, RemoteFail> {
     let status = resp.status();
     let hdr = |n: &str| resp.headers().get(n).and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
     let ct = hdr("content-type");
-    let enc = hdr("content-encoding");
-    let cl = hdr("content-length");
-    let bytes = resp.bytes().await.map_err(|e| format!("读取列表响应失败（HTTP {status}）：{e}"))?;
+    let bytes = resp.bytes().await.map_err(|e| RemoteFail::plain(format!("读取列表响应失败（HTTP {status}）：{e}")))?;
     if bytes.is_empty() {
-        return Err(format!("列表响应为空（HTTP {status}，content-type: {ct}）"));
+        return Err(RemoteFail::plain(format!("列表响应为空（HTTP {status}，content-type: {ct}）")));
     }
     // ① 标准 JSON
     if let Ok(v) = serde_json::from_slice::<Value>(&bytes) {
@@ -8498,12 +8555,13 @@ async fn read_docs_list(resp: reqwest::Response) -> Result<Vec<String>, String> 
         }
     }
     if !out.is_empty() { return Ok(out); }
-    let n = bytes.len().min(200);
-    let snip = String::from_utf8_lossy(&bytes[..n]).replace('\n', " ");
-    Err(format!(
-        "列表响应无法识别（HTTP {status}，content-type: {ct}，encoding: {enc}，content-length: {cl}，实收 {} 字节）；开头：{snip}",
+    if looks_like_web_page(&ct, &bytes) {
+        return Err(RemoteFail::web_page(web_page_msg("远端文档列表", status, &ct)));
+    }
+    Err(RemoteFail::plain(format!(
+        "列表响应无法识别（HTTP {status}，content-type: {ct}，实收 {} 字节）",
         bytes.len()
-    ))
+    )))
 }
 
 /// 登录远端并拉全量（幂等：内容相同跳过）：**结构优先、正文后台**。
@@ -8568,7 +8626,7 @@ async fn desktop_pull(State(st): State<Arc<AppState>>, h: HeaderMap, body: Bytes
         let j: Value = match resp {
             Ok(r) => match read_json(r, "登录").await {
                 Ok(v) => v,
-                Err(e) => return err(StatusCode::BAD_GATEWAY, e).into_response(),
+                Err(f) => return remote_fail(f, &server).into_response(),
             },
             Err(e) => return err(StatusCode::BAD_GATEWAY, format!("连接登录接口失败：{e}")).into_response(),
         };
@@ -8588,12 +8646,16 @@ async fn desktop_pull(State(st): State<Arc<AppState>>, h: HeaderMap, body: Bytes
         .header("x-litmus-token", &rtoken).send().await
     {
         Ok(r) if r.status() == StatusCode::UNAUTHORIZED => return err(StatusCode::BAD_REQUEST, "远端登录已失效，请退出登录后重新登录").into_response(),
-        Ok(r) => match r.error_for_status() { Ok(r) => r, Err(e) => return err(StatusCode::BAD_GATEWAY, format!("远端拒绝：{e}")).into_response() },
+        Ok(r) => r,
         Err(e) => return err(StatusCode::BAD_GATEWAY, format!("连接失败：{e}")).into_response(),
     };
+    // 非 2xx 也要读正文：WAF / 登录页会回 403 的网页，这时要给「手动打开」的备选而不是一句「远端拒绝」。
+    let list_status = list.status();
     let docs: Vec<String> = match read_docs_list(list).await {
         Ok(v) => v,
-        Err(e) => return err(StatusCode::BAD_GATEWAY, e).into_response(),
+        Err(f) if f.web_page => return remote_fail(f, &server).into_response(),
+        Err(f) if !list_status.is_success() => return err(StatusCode::BAD_GATEWAY, format!("远端拒绝（HTTP {list_status}）：{}", f.msg)).into_response(),
+        Err(f) => return err(StatusCode::BAD_GATEWAY, f.msg).into_response(),
     };
     // Validate all remote paths before any filesystem operation.
     let mut docs: Vec<String> = docs.into_iter().filter(|p| remote::valid_path(p)).collect();

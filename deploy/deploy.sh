@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Litmus 双轨部署（唯一入口）。2026-12 起生产源站为家里飞牛 NAS（Debian 12, x86_64），
 # 经 Cloudflare Tunnel（cloudflared → 127.0.0.1:18080 反代）对外服务；SSH 走 Tailscale 内网。
-#   GitHub 轨：gitleaks 扫描 → git add -A（.gitignore 已排除密钥/本地数据/.mimosa）→ commit → push origin main
+#   GitHub 轨：暂存区校验防线 → git add -A → 二次校验 + gitleaks 扫描 → commit → 推送区间校验 → push origin main
 #   服务器轨：rsync 工作区 → 上传 musl 静态二进制 → sudo 重启 systemd
 # 用法：./deploy/deploy.sh (--prebuilt <二进制> | --fetch-ci | --skip-bin) [--server-only] [--dry-run] [-m "提交信息"]
 #   --prebuilt     上传本机已有的 x86_64 Linux（musl 静态）二进制并安装
@@ -24,6 +24,7 @@ OPS_DIR="/www/ops/litmus"   # outside any web root; never --delete
 SSH_OPTS="ssh -i ${SSH_KEY} -p ${SSH_PORT} -o StrictHostKeyChecking=accept-new -o ConnectTimeout=15"
 SSH_CMD="${SSH_OPTS} ${USER_}@${HOST}"
 GITLEAKS="${GITLEAKS:-$HOME/.local/bin/gitleaks}"
+STAGING_GUARD="./deploy/check-staging.sh"
 REPO_SLUG="${REPO_SLUG:-sevenaaaaaaaaa/litmus}"
 
 PREBUILT=""; FETCH_CI=0; SKIP_BIN=""; SERVER_ONLY=0; DRY_RUN=0
@@ -61,19 +62,30 @@ fi
 if [ "$SERVER_ONLY" = 1 ]; then
   echo "--server-only：跳过 git"
 elif [ "$DRY_RUN" = 1 ]; then
-  step "git（dry-run：只展示待提交变更，不 commit/push）"
+  step "git（dry-run：校验待提交变更与待推送区间，不 commit/push）"
   git status --short
+  "$STAGING_GUARD" --worktree
+  if git rev-parse --verify origin/main >/dev/null 2>&1; then
+    "$STAGING_GUARD" --range origin/main..HEAD
+  fi
   "$GITLEAKS" git --pre-commit --redact --no-banner || { echo "gitleaks 发现泄漏（未暂存变更），中止"; exit 1; }
 else
-  step "gitleaks 扫描 + git 提交推送"
+  step "暂存区校验 + gitleaks 扫描 + git 提交推送"
   if [ -n "$(git status --porcelain)" ]; then
+    "$STAGING_GUARD" --worktree
     git add -A
+    if ! "$STAGING_GUARD" --staged; then
+      echo "暂存区校验失败，已中止（变更仍在暂存区，请核对或 git reset 后重试）"; exit 1
+    fi
     if ! "$GITLEAKS" git --pre-commit --staged --redact --no-banner; then
       echo "gitleaks 发现泄漏，已中止（变更仍在暂存区，请修复或 git reset 后重试）"; exit 1
     fi
     git commit -m "$MSG" | head -2
   else
     echo "无未提交变更（跳过 commit）"
+  fi
+  if git rev-parse --verify origin/main >/dev/null 2>&1; then
+    "$STAGING_GUARD" --range origin/main..HEAD
   fi
   git push origin main
 fi

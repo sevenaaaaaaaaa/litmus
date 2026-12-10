@@ -137,11 +137,14 @@ test('merge3：不重叠的改动都留下，撞在一处的两边都留并标�
   assert.deepEqual(m(base, base + '\nsame', base + '\nsame'), { text: base + '\nsame', conflicts: 0 });
 });
 
-test('autoTags：写下的 #标签优先，否则匹配库里用过的标签词', () => {
+test('autoTags：写下的 #标签优先，否则匹配库里用过的标签词，都未命中则兜底随手记与当月标签', () => {
   const c = ctx(['tagHit', 'autoTags'], "const order=[{g:['AI','知识管理']},{g:['写作']}];");
   const v = t => JSON.parse(vm.runInContext('JSON.stringify(autoTags(' + JSON.stringify(t) + '))', c));
+  const now = new Date();
+  const fallback = ['随手记', `${now.getFullYear()}年${now.getMonth() + 1}月`];
   assert.deepEqual(v('随手记：今天用 #读书 的方法'), ['读书']);
   assert.deepEqual(v('AI 帮我整理知识管理'), ['AI', '知识管理']);
-  assert.deepEqual(v('wait for it'), []);
-  assert.deepEqual(v('完全无关的一句话'), []);
+  assert.equal(vm.runInContext("tagHit('wait for it', 'AI')", c), false);
+  assert.deepEqual(v('wait for it'), fallback);
+  assert.deepEqual(v('完全无关的一句话'), fallback);
 });
