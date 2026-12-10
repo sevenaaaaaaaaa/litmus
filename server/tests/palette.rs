@@ -562,7 +562,8 @@ fn zero_hex_in_tokens_and_shell_chrome() {
     assert!(t.is_empty(), "tokens.css 出现非 oklch 色值：{t:?}");
     // field.html：<style> + 静态标记（到主脚本为止）。主脚本里的导出管线面向不支持 oklch 的外部渲染器
     // （公众号内联、导出 HTML 代码高亮），属于"出口格式"，不在壳的配色契约内。
-    let end = INDEX.find("<script data-cfasync").expect("主脚本标记");
+    // 主脚本是最后一个带 data-cfasync 的 <script>（<head> 里那段「主题与桌面标记」也带同一个免优化标记）
+    let end = INDEX.rfind("<script data-cfasync").expect("主脚本标记");
     let shell = strip_comments(&INDEX[..end]);
     let s = color_literals(&shell);
     assert!(s.is_empty(), "field.html 壳（样式与标记）出现非 oklch 色值：{s:?}");

@@ -46,8 +46,8 @@ footer{text-align:center;font-size:var(--fs-1);color:var(--ink-2);padding:0 20px
 <header><b>Litmus</b><span>加密分享</span><span class="lock"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><rect x="3" y="7" width="10" height="7" rx="1.5"/><path d="M5.5 7V5a2.5 2.5 0 0 1 5 0v2"/></svg>端到端加密</span></header>
 <main id="main"><div class="box"><p>正在解密…</p></div></main>
 <footer>内容在你的浏览器里解密；存放它的服务器只有密文，看不到内容。</footer>
-<script id="share-data" type="application/json">__SHARE_DATA__</script>
-<script>
+<script id="share-data" type="application/json" data-cfasync="false">__SHARE_DATA__</script>
+<script data-cfasync="false">
 (function(){
   var main = document.getElementById('main');
   var esc = function(s){ return String(s).replace(/[&<>"]/g, function(c){ return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]; }); };

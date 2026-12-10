@@ -8,12 +8,15 @@
 const INDEX: &str = include_str!("../web/field.html");
 
 fn shell() -> &'static str {
-    let end = INDEX.find("<script data-cfasync").expect("主脚本标记");
+    // 主脚本是最后一个带 data-cfasync 的 <script>：<head> 里那段「主题与桌面标记」
+    // 也带同一个免优化标记（Cloudflare Rocket Loader 会把不带标记的脚本延迟执行），
+    // 所以这里取最后一次出现，而不是第一次。
+    let end = INDEX.rfind("<script data-cfasync").expect("主脚本标记");
     &INDEX[..end]
 }
 
 fn main_script() -> &'static str {
-    let start = INDEX.find("<script data-cfasync").expect("主脚本标记");
+    let start = INDEX.rfind("<script data-cfasync").expect("主脚本标记");
     &INDEX[start..]
 }
 

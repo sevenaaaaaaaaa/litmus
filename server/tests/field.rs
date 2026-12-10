@@ -7,7 +7,8 @@
 const FIELD: &str = include_str!("../web/field.html");
 
 fn shell() -> &'static str {
-    let end = FIELD.find("<script data-cfasync").expect("主脚本标记");
+    // 主脚本是最后一个带 data-cfasync 的 <script>（<head> 里那段「主题与桌面标记」也带同一个免优化标记）
+    let end = FIELD.rfind("<script data-cfasync").expect("主脚本标记");
     &FIELD[..end]
 }
 

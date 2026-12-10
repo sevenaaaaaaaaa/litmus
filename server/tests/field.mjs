@@ -8,8 +8,10 @@ import vm from 'node:vm';
 const html = fs.readFileSync(new URL('../web/field.html', import.meta.url), 'utf8');
 
 test('知识场主脚本可完整解析', () => {
-  const m = html.match(/<script data-cfasync="false">([\s\S]*?)<\/script>/);
-  assert.ok(m, '找不到知识场主脚本');
+  // 主脚本是最后一个带 data-cfasync 的 <script>（<head> 里那段「主题与桌面标记」也带同一个免优化标记）
+  const all = [...html.matchAll(/<script data-cfasync="false">([\s\S]*?)<\/script>/g)];
+  assert.ok(all.length, '找不到知识场主脚本');
+  const m = all[all.length - 1];
   assert.doesNotThrow(() => new vm.Script(m[1]));
 });
 
