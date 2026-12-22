@@ -4506,6 +4506,7 @@ function presence(){
       if (ty === 'hello'){ myPeer = d.id != null ? d.id : x.id; peersN = x.peers || peersN; showVault(); announce(); return; }
       if (ty === 'join'){ peersN = d.peers || x.peers || peersN; showVault(); announce(); return; }
       if (ty === 'leave'){ peersN = d.peers || x.peers || peersN; peers.delete(d.from); showVault(); renderPeers(); return; }
+      if (ty === 'synced'){ if (!editing) refreshSoon(); if (APP) api('/desktop/pull/status').then(renderRemotePull).catch(() => {}); return; }
       if (d.from === myPeer && d.from != null) return;
       if (ty === 'state'){ peers.set(d.from, Object.assign(peers.get(d.from) || {}, {nick:x.nick, doc:x.doc, mode:x.mode, at:Date.now()})); if (!x.doc) { const p = peers.get(d.from); p.start = p.end = null; } renderPeers(); return; }
       if (ty === 'caret'){ const p = Object.assign(peers.get(d.from) || {}, {doc:x.doc, start:x.start, end:x.end, at:Date.now(), mode:'edit'}); peers.set(d.from, p); renderCarets(); return; }
@@ -5145,11 +5146,14 @@ let remoteAccount = null, remotePullTimer = 0;
 function remotePullText(job){
   if (job.active && job.phase === 'connecting') return '正在登录并读取远端目录…';
   if (job.active && job.phase === 'push') return '正在上传本机改动 ' + (job.done || 0) + ' / ' + (job.total || 0) + ' 篇（可取消）';
+  if (job.active && job.phase === 'delete') return '正在把本机删掉、改名的笔记同步到服务器…';
   if (job.active) return '正在下载 ' + (job.done || 0) + ' / ' + (job.total || 0) + ' 篇' + (job.pct != null ? ' · ' + job.pct + '%' : '') + '（可取消，已下载的先能用）';
   if (job.error) return '同步未完成：' + job.error;
-  if (job.finished) return '已同步 · 上传 ' + (job.uploaded || 0) + ' 篇 · 下载 ' + (job.pulled || 0) + ' 篇 · 未变 ' + (job.skipped || 0) + ' 篇' +
-    ((job.conflicts || job.push_conflicts) ? ' · ' + ((job.conflicts || 0) + (job.push_conflicts || 0)) + ' 篇冲突已各存副本' : '');
-  return '双向同步：服务器的改动会拉到本机，本机的改动也会推回服务器；两边都改过的各自另存冲突副本。';
+  if (job.finished) return (job.auto ? '已自动同步' : '已同步') + ' · ' + new Date(job.finished * 1000).toLocaleTimeString([], {hour:'2-digit', minute:'2-digit'}) + ' · 上传 ' + (job.uploaded || 0) + ' 篇 · 下载 ' + (job.pulled || 0) + ' 篇 · 未变 ' + (job.skipped || 0) + ' 篇' +
+    (job.merged ? ' · ' + job.merged + ' 篇两边的改动已自动合并' : '') +
+    ((job.deleted || job.removed) ? ' · 删除跟着走了 ' + ((job.deleted || 0) + (job.removed || 0)) + ' 篇（都在回收站）' : '') +
+    ((job.conflicts || job.push_conflicts) ? ' · ' + ((job.conflicts || 0) + (job.push_conflicts || 0)) + ' 篇改到同一处，已各存副本' : '');
+  return '自动双向同步：保存后、回到窗口时、每分钟各同步一轮；新建、修改、删除、改名都会跟到所有设备。';
 }
 function renderRemotePull(job){
   if ((!remoteAccount || !remoteAccount.connected) && !job.active) job = {};
@@ -5198,9 +5202,9 @@ async function openAccount(){
       '<form id="ac-form" autocomplete="on"><label for="ac-server">服务器地址</label><input id="ac-server" name="server" type="url" inputmode="url" autocapitalize="none" spellcheck="false" placeholder="https://example.com/litmus" required value="' + esc(account.server || 'https://nownexts.com/litmus') + '"' + (account.connected ? ' disabled' : '') + '>' +
       '<label for="ac-user">用户名</label><input id="ac-user" type="text" name="username" autocomplete="username" autocapitalize="none" spellcheck="false" required value="' + esc(account.user || '') + '"' + (account.connected ? ' disabled' : '') + '>' +
       (account.connected ? '' : '<label for="ac-pass">密码</label><input id="ac-pass" name="password" type="password" autocomplete="current-password" required>') +
-      '<label for="ac-days">同步范围</label><select id="ac-days" class="sel"><option value="90" selected>最近 90 天</option><option value="0">全部</option><option value="30">最近 30 天</option><option value="7">最近 7 天</option></select>' +
-      '<div class="acts"><button type="submit" class="btn pri" id="ac-go">' + (account.connected ? '获取最新内容' : '登录并同步') + '</button>' + (account.connected ? '<button type="button" class="btn" id="ac-out">退出登录</button>' : '') + '<button type="button" class="btn" id="ac-cancel" hidden>取消同步</button></div><p class="bad" id="ac-error" role="alert"></p></form>' +
-      '<p class="hint" id="ac-status" role="status" aria-live="polite"></p><p class="hint">双向同步：本机改动自动推回服务器，服务器改动拉到本机；两边都改过的各自另存冲突副本，绝不静默覆盖。同步在后台分批跑、随时可取消；笔记离线也能打开。退出登录会保留笔记。</p>';
+      '<label for="ac-days">同步范围</label><select id="ac-days" class="sel"><option value="0" selected>全部</option><option value="90">最近 90 天</option><option value="30">最近 30 天</option><option value="7">最近 7 天</option></select>' +
+      '<div class="acts"><button type="submit" class="btn pri" id="ac-go">' + (account.connected ? '立即同步' : '登录并同步') + '</button>' + (account.connected ? '<button type="button" class="btn" id="ac-out">退出登录</button>' : '') + '<button type="button" class="btn" id="ac-cancel" hidden>取消同步</button></div><p class="bad" id="ac-error" role="alert"></p></form>' +
+      '<p class="hint" id="ac-status" role="status" aria-live="polite"></p><p class="hint">自动双向同步：登录后这台设备会在保存后、回到窗口时、每分钟各同步一轮，新建、修改、删除、改名都跟到所有设备。两边改了同一篇的不同地方会自动合并；改到同一处才各存一份副本，绝不静默覆盖。删掉的笔记进回收站，可找回。离线照常用，联网后补上。退出登录会保留笔记。</p>';
     renderRemotePull(job);
     if ($('ac-cancel')) $('ac-cancel').onclick = async () => {
       const c = $('ac-cancel'); c.disabled = true;
@@ -6173,6 +6177,8 @@ if (APP) api('/desktop/account').then(account => {
   remoteAccount = account;
   return api('/desktop/pull/status');
 }).then(job => { renderRemotePull(job); if (job.active) pollRemotePull(); }).catch(() => {});
+/* 回到窗口就叫醒自动同步：在别的设备上刚改的，切回来就能看到 */
+if (APP) document.addEventListener('visibilitychange', () => { if (!document.hidden && remoteAccount && remoteAccount.connected) api('/desktop/pull/kick', {method:'POST'}).catch(() => {}); });
 function openHelp(){ $('help').classList.add('on'); $('help').scrollTop = 0; }
 $('b-help').onclick = openHelp; $('b-trash').onclick = () => openTrash(); $('help-x').onclick = () => $('help').classList.remove('on');
 /* ConFlow 加工：场上常驻入口（0.30 强化旧行动）：有选中的加工多选，在读的加工这篇，否则开全新任务 */

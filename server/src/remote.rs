@@ -97,12 +97,61 @@ fn write_atomic(dest: &Path, bytes: &[u8]) -> Result<(), String> {
 fn fingerprint_path(root: &Path, server: &str, path: &str) -> PathBuf {
     root.join(".litmus/local/remote-meta").join(hash(format!("{server}\n{path}").as_bytes()))
 }
+fn key(server: &str, path: &str) -> String { hash(format!("{server}\n{path}").as_bytes()) }
+fn hash_file(root: &Path, server: &str, path: &str) -> PathBuf { root.join(".litmus/local/remote-hashes").join(key(server, path)) }
+fn base_file(root: &Path, server: &str, path: &str) -> PathBuf { root.join(".litmus/local/remote-base").join(key(server, path)) }
 
 /// 上次同步记下的远端指纹（size:mtime）与本地文件都在，且远端没变 → 不必再下载。
 pub(super) fn unchanged(root: &Path, server: &str, path: &str, remote: &str) -> bool {
     if !root.join(path).is_file() { return false; }
-    let baseline = root.join(".litmus/local/remote-hashes").join(hash(format!("{server}\n{path}").as_bytes()));
-    baseline.is_file() && std::fs::read_to_string(fingerprint_path(root, server, path)).ok().as_deref() == Some(remote)
+    hash_file(root, server, path).is_file() && std::fs::read_to_string(fingerprint_path(root, server, path)).ok().as_deref() == Some(remote)
+}
+
+/// 上次两边一致的那一版的哈希（冲突判定、远端删除的前提）。
+pub(super) fn baseline(root: &Path, server: &str, path: &str) -> Option<String> {
+    std::fs::read_to_string(hash_file(root, server, path)).ok()
+}
+
+/// 记下「两边一致」的这一版：哈希给冲突判定，正文给三方合并，路径给删除传播。
+pub(super) fn set_baseline(root: &Path, server: &str, path: &str, text: &str) -> Result<(), String> {
+    let h = hash(text.as_bytes());
+    let entry = json!({"server": server, "path": path, "hash": h, "text": text});
+    write_atomic(&base_file(root, server, path), entry.to_string().as_bytes())?;
+    write_atomic(&hash_file(root, server, path), h.as_bytes())
+}
+
+/// 这篇两边都不再有：忘掉同步记录，之后谁再建同名都当新文档。
+pub(super) fn clear_baseline(root: &Path, server: &str, path: &str) {
+    for p in [hash_file(root, server, path), base_file(root, server, path), fingerprint_path(root, server, path)] {
+        let _ = std::fs::remove_file(p);
+    }
+}
+
+/// 基线正文（只在与基线哈希对得上时给出，旧版本同步过的文档没有正文）。
+fn base_text(root: &Path, server: &str, path: &str) -> Option<String> {
+    let v: Value = serde_json::from_slice(&std::fs::read(base_file(root, server, path)).ok()?).ok()?;
+    let text = v.get("text")?.as_str()?.to_string();
+    (baseline(root, server, path)? == hash(text.as_bytes())).then_some(text)
+}
+
+/// 和这台服务器同步过的全部路径（删除传播只看这些：没同步过的本机新文档不会被当成「远端删了」）。
+pub(super) fn synced_paths(root: &Path, server: &str) -> Vec<String> {
+    let Ok(rd) = std::fs::read_dir(root.join(".litmus/local/remote-base")) else { return Vec::new() };
+    let mut out: Vec<String> = rd.flatten()
+        .filter_map(|e| serde_json::from_slice::<Value>(&std::fs::read(e.path()).ok()?).ok())
+        .filter(|v| v.get("server").and_then(|s| s.as_str()) == Some(server))
+        .filter_map(|v| v.get("path").and_then(|p| p.as_str()).map(String::from))
+        .filter(|p| valid_path(p))
+        .collect();
+    out.sort();
+    out
+}
+
+/// 三方合并（按行）：base 是上次两边一致的那版。两边改的地方不重叠就合在一起；
+/// 撞在同一处就放弃，交回冲突副本由人来挑。HTML 不按行合（标签挤在一行，合了也不可信）。
+pub(super) fn merge3(path: &str, base: &str, local: &str, remote: &str) -> Option<String> {
+    if !path.to_ascii_lowercase().ends_with(".md") { return None; }
+    diffy::merge(base, local, remote).ok()
 }
 
 /// 本机 Notes/ 下可同步的文档（Notes/*.md|html），跳过软链、点文件与冲突副本
@@ -144,11 +193,13 @@ fn conflict_path(path: &str, content_hash: &str) -> String {
     else { format!("{dir}{stem}-本机冲突-{}.{ext}", &content_hash[..12]) }
 }
 
-/// 单篇上传。Err(true)=远端已被别处改过（服务器 409），Err(false)=网络/服务器错误。
+enum Upload { Done, Conflict(Option<String>), Failed }
+
+/// 单篇上传。Conflict=远端已被别处改过（服务器 409，带回远端现内容），Failed=网络/服务器错误。
 async fn upload_doc(
     client: &reqwest::Client, server: &str, rtoken: &str,
     path: &str, source: &str, base: Option<&str>,
-) -> Result<(), bool> {
+) -> Upload {
     let mut req = client.put(format!("{server}/doc"))
         .query(&[("path", path)])
         .header("x-litmus-token", rtoken)
@@ -157,13 +208,26 @@ async fn upload_doc(
     // 新增的本机文件给哨兵值：远端真有同名（没见过）就 409 走冲突，绝不盲盖。
     if let Some(b) = base { req = req.header("x-base-hash", b); }
     match req.body(source.to_string()).send().await {
-        Ok(resp) if resp.status() == StatusCode::CONFLICT => Err(true),
-        Ok(resp) => resp.error_for_status().map(|_| ()).map_err(|_| false),
-        Err(_) => Err(false),
+        Ok(resp) if resp.status() == StatusCode::CONFLICT => {
+            let cur = resp.json::<Value>().await.ok().and_then(|v| v.get("source").and_then(|s| s.as_str()).map(String::from));
+            Upload::Conflict(cur)
+        }
+        Ok(resp) if resp.status().is_success() => Upload::Done,
+        _ => Upload::Failed,
     }
 }
 
-/// 单篇推送：0=本机没动，1=已上传，2=失败，3=以本机冲突副本上传。
+/// 取远端一篇的正文：Ok(None)=远端没有这篇，Err=网络/服务器错误。
+async fn fetch_doc(client: &reqwest::Client, server: &str, rtoken: &str, path: &str) -> Result<Option<String>, ()> {
+    let resp = client.get(format!("{server}/doc")).query(&[("path", path)])
+        .header("x-litmus-token", rtoken).send().await.map_err(|_| ())?;
+    if resp.status() == StatusCode::NOT_FOUND { return Ok(None); }
+    if !resp.status().is_success() { return Err(()); }
+    let v: Value = resp.json().await.map_err(|_| ())?;
+    Ok(v.get("source").and_then(|s| s.as_str()).map(String::from))
+}
+
+/// 单篇推送：0=本机没动，1=已上传，2=失败，3=以本机冲突副本上传，4=与远端改动自动合并后上传。
 pub(super) async fn push_one(
     client: &reqwest::Client, server: &str, rtoken: &str, root: &Path,
     path: &str, manifest: &std::collections::HashMap<String, String>,
@@ -171,10 +235,12 @@ pub(super) async fn push_one(
     let bytes = match std::fs::read(root.join(path)) { Ok(b) => b, Err(_) => return (0, 0) };
     let Ok(source) = std::str::from_utf8(&bytes) else { return (0, 0) };
     let local = hash(&bytes);
-    let baseline_file = root.join(".litmus/local/remote-hashes").join(hash(format!("{server}\n{path}").as_bytes()));
-    let baseline = std::fs::read_to_string(&baseline_file).ok();
-    // 本机自我上次同步后没动过：不推（本机删除不推，绝不替远端删）
-    if baseline.as_deref() == Some(local.as_str()) { return (0, 0); }
+    let baseline = baseline(root, server, path);
+    // 本机自我上次同步后没动过：不推。旧版本同步过、还没存基线正文的顺手补上（合并与删除传播要用）。
+    if baseline.as_deref() == Some(local.as_str()) {
+        if !base_file(root, server, path).is_file() { let _ = set_baseline(root, server, path, source); }
+        return (0, 0);
+    }
     // 主文档旁边还有没整理的「-远端冲突-」副本：说明上一轮两边都改过、冲突未决。
     // 这时本机主版本不下手（哪怕远端看起来没变），一律按冲突另传，远端原文不动，
     // 直到用户把副本整理掉。
@@ -188,36 +254,110 @@ pub(super) async fn push_one(
     let mut target = path.to_string();
     let mut base = baseline.clone().or_else(|| Some("litmus-push-new".into()));
     let mut is_conflict = false;
+    if !has_unresolved && baseline.is_none() && manifest.contains_key(path) {
+        // 从未同步过而远端已有同名：内容本来就一样（两台设备各有一份）就直接认作已同步
+        if let Ok(Some(remote)) = fetch_doc(client, server, rtoken, path).await {
+            if remote == source {
+                let _ = set_baseline(root, server, path, source);
+                return (0, 0);
+            }
+        }
+    }
     if has_unresolved || (baseline.is_none() && manifest.contains_key(path)) {
         // 从未拉过而远端已有同名：没见过的远端内容也绝不覆盖
         target = conflict_path(path, &local);
         base = None;
         is_conflict = true;
+        // 冲突副本名带本机内容哈希：远端清单里已有 = 这一版早就另传过了，不再重复上传
+        if manifest.contains_key(&target) { return (0, 0); }
     }
     for attempt in 0..2u8 {
         match upload_doc(client, server, rtoken, &target, source, base.as_deref()).await {
-            Ok(()) => {
-                if !is_conflict {
-                    // 上传成功：基线记成刚推上去的内容，下次同步本机没动就不再推
-                    if let Some(dir) = baseline_file.parent() { let _ = std::fs::create_dir_all(dir); }
-                    let _ = std::fs::write(&baseline_file, &local);
-                }
+            Upload::Done => {
+                // 上传成功：基线记成刚推上去的内容，下次同步本机没动就不再推
+                if !is_conflict { let _ = set_baseline(root, server, path, source); }
                 return (if is_conflict { 3 } else { 1 }, bytes.len() as u64);
             }
-            // 远端自我上次同步后也被改过：本机版本以冲突副本另传，远端原文不动
-            Err(true) if !is_conflict => {
+            // 远端自我上次同步后也被改过：先试三方合并，改的地方不重叠就合成一版两边都换上；
+            // 合不了再把本机版本以冲突副本另传，远端原文不动
+            Upload::Conflict(remote) if !is_conflict => {
+                let merged = remote.as_deref().zip(base_text(root, server, path))
+                    .and_then(|(remote, b)| merge3(path, &b, source, remote).map(|m| (m, hash(remote.as_bytes()))));
+                if let Some((m, remote_hash)) = merged {
+                    if let Upload::Done = upload_doc(client, server, rtoken, path, &m, Some(&remote_hash)).await {
+                        // 合并期间本机又改了就不覆盖，下一轮按新改动再推
+                        if std::fs::read(&dest).ok().map(|b| hash(&b)).as_deref() == Some(local.as_str()) {
+                            if write_atomic(&dest, m.as_bytes()).is_err() { return (2, 0); }
+                        }
+                        let _ = set_baseline(root, server, path, &m);
+                        return (4, m.len() as u64);
+                    }
+                }
                 target = conflict_path(path, &local);
                 base = None;
                 is_conflict = true;
             }
-            // 冲突副本服务器上已有（上次传过、本地被删）：当作已同步，拉取会把带回来
-            Err(true) => return (3, bytes.len() as u64),
+            Upload::Conflict(_) => return (0, 0),
             // 网络抖动重试一次
-            Err(false) if attempt == 0 => {}
-            Err(_) => return (2, 0),
+            Upload::Failed if attempt == 0 => {}
+            Upload::Failed => return (2, 0),
         }
     }
     (2, 0)
+}
+
+/// 本机删掉（或改名走）的已同步文档跟着删远端：远端自上次同步后没动过才删（进远端回收站，可找回）；
+/// 远端被别处改过 → 不删，随后的拉取把新版带回来（改动胜过删除）。
+/// 返回 (路径, 0=没删/远端有新版 1=已删 2=失败)。
+pub(super) async fn push_deletions(client: &reqwest::Client, server: &str, rtoken: &str, root: &Path, gone: Vec<String>) -> Vec<(String, u8)> {
+    let mut out = Vec::with_capacity(gone.len());
+    for path in gone {
+        let Some(base) = baseline(root, server, path.as_str()) else { continue };
+        // 先核对远端现内容：旧服务器不认 DELETE 上的 x-base-hash，也不能误删别处的新改动
+        let code = match fetch_doc(client, server, rtoken, &path).await {
+            Ok(None) => { clear_baseline(root, server, &path); 1 }
+            Ok(Some(cur)) if hash(cur.as_bytes()) != base => { clear_baseline(root, server, &path); 0 }
+            Ok(Some(_)) => match client.delete(format!("{server}/doc")).query(&[("path", path.as_str())])
+                .header("x-litmus-token", rtoken).header("x-base-hash", &base).send().await
+            {
+                Ok(r) if r.status().is_success() || r.status() == StatusCode::NOT_FOUND => { clear_baseline(root, server, &path); 1 }
+                Ok(r) if r.status() == StatusCode::CONFLICT => { clear_baseline(root, server, &path); 0 }
+                _ => 2,
+            },
+            Err(()) => 2,
+        };
+        out.push((path, code));
+    }
+    out
+}
+
+/// 一次少掉大半（且不止几篇）多半是库没挂上 / 服务器换了空库，不是人删的：这时删除一律不传播。
+pub(super) fn mass_loss(gone: usize, synced: usize) -> bool {
+    gone > 20 && gone * 2 > synced
+}
+
+/// 本机删掉（或改名走）的已同步文档。一次少掉大半 → Err(篇数)，不传播。
+pub(super) fn local_gone(root: &Path, server: &str) -> Result<Vec<String>, usize> {
+    let synced = synced_paths(root, server);
+    let gone: Vec<String> = synced.iter().filter(|p| !root.join(p).exists()).cloned().collect();
+    if mass_loss(gone.len(), synced.len()) { return Err(gone.len()); }
+    Ok(gone)
+}
+
+/// 远端已没有的已同步文档：返回本机没改过、该跟着移进回收站的路径；本机改过的留着
+/// （忘掉同步记录，下一轮当新文档推回去，改动胜过删除）。一次少掉大半 → Err(篇数)，什么都不动。
+pub(super) fn remote_gone(root: &Path, server: &str, remote_now: &std::collections::HashSet<String>) -> Result<Vec<String>, usize> {
+    let synced = synced_paths(root, server);
+    let total = synced.len();
+    let gone: Vec<String> = synced.into_iter().filter(|p| !remote_now.contains(p)).collect();
+    if mass_loss(gone.len(), total) { return Err(gone.len()); }
+    let mut out = Vec::new();
+    for p in gone {
+        let local = std::fs::read(root.join(&p)).ok().map(|b| hash(&b));
+        if local.is_some() && local == baseline(root, server, &p) { out.push(p.clone()); }
+        clear_baseline(root, server, &p);
+    }
+    Ok(out)
 }
 
 pub(super) fn save_fingerprint(root: &Path, server: &str, path: &str, remote: &str) -> Result<(), String> {
@@ -226,8 +366,7 @@ pub(super) fn save_fingerprint(root: &Path, server: &str, path: &str, remote: &s
     std::fs::write(p, remote).map_err(|e| e.to_string())
 }
 
-/// Returns 0=unchanged, 1=downloaded, 3=conflict copy. Never overwrite local edits.
-/// The caller holds the kernel lock so editor saves cannot race this write.
+/// Returns 0=unchanged, 1=downloaded, 3=conflict copy, 4=merged with local edits. Never overwrite local edits.
 pub(super) fn store(root: &Path, server: &str, path: &str, source: &str) -> Result<u8, String> {
     if !valid_path(path) { return Err("远端文档路径无效".into()); }
     let dest = root.join(path);
@@ -239,21 +378,28 @@ pub(super) fn store(root: &Path, server: &str, path: &str, source: &str) -> Resu
             return Err("远端文档路径包含符号链接".into());
         }
     }
-    let hashes = root.join(".litmus/local/remote-hashes");
-    std::fs::create_dir_all(&hashes).map_err(|e| e.to_string())?;
-    let baseline = hashes.join(hash(format!("{server}\n{path}").as_bytes()));
-    let previous = std::fs::read_to_string(&baseline).ok();
+    let previous = baseline(root, server, path);
     let incoming = hash(source.as_bytes());
-    let existing = match std::fs::read(&dest) {
-        Ok(bytes) => Some(hash(&bytes)),
+    let existing_bytes = match std::fs::read(&dest) {
+        Ok(bytes) => Some(bytes),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
         Err(e) => return Err(e.to_string()),
     };
+    let existing = existing_bytes.as_deref().map(hash);
     if existing.as_deref() == Some(&incoming) || previous.as_deref() == Some(&incoming) && existing.is_some() {
-        std::fs::write(baseline, &incoming).map_err(|e| e.to_string())?;
+        set_baseline(root, server, path, source)?;
         return Ok(0);
     }
     let conflict = existing.is_some() && existing != previous;
+    if conflict {
+        // 两边都改过：先试三方合并，合得上就写合并版（下一轮推回远端），不留副本
+        let local = existing_bytes.as_deref().and_then(|b| std::str::from_utf8(b).ok());
+        if let Some(m) = local.zip(base_text(root, server, path)).and_then(|(l, b)| merge3(path, &b, l, source)) {
+            write_atomic(&dest, m.as_bytes())?;
+            set_baseline(root, server, path, source)?;
+            return Ok(4);
+        }
+    }
     let target = if conflict {
         let stem = dest.file_stem().unwrap().to_string_lossy();
         let ext = dest.extension().unwrap().to_string_lossy();
@@ -269,7 +415,7 @@ pub(super) fn store(root: &Path, server: &str, path: &str, source: &str) -> Resu
             Err(e) => return Err(e.to_string()),
         }
     } else { write_atomic(&target, source.as_bytes())?; }
-    std::fs::write(baseline, incoming).map_err(|e| e.to_string())?;
+    set_baseline(root, server, path, source)?;
     Ok(if conflict { 3 } else { 1 })
 }
 
@@ -573,6 +719,146 @@ mod tests {
         assert_eq!(job["push_conflicts"], 3, "{job}");
         assert_eq!(docs.lock().unwrap()["Notes/new.md"], "server edit");
         assert_eq!(docs.lock().unwrap()["Notes/a.md"], "server a");
+    }
+
+    #[test]
+    fn merge3_joins_disjoint_edits_and_refuses_overlaps() {
+        let base = "# T\n\n第一段\n\n第二段\n";
+        assert_eq!(merge3("Notes/a.md", base, "# T\n\n第一段【A】\n\n第二段\n", "# T\n\n第一段\n\n第二段【B】\n").as_deref(),
+            Some("# T\n\n第一段【A】\n\n第二段【B】\n"));
+        assert_eq!(merge3("Notes/a.md", base, "# T\n\n第一段【A】\n\n第二段\n", "# T\n\n第一段【B】\n\n第二段\n"), None);
+        assert_eq!(merge3("Notes/a.html", base, "x", "y"), None);
+    }
+
+    #[test]
+    fn pull_merges_disjoint_local_edits_instead_of_copying() {
+        let dir = tempfile::tempdir().unwrap(); let root = dir.path();
+        assert_eq!(store(root, "s", "Notes/a.md", "# T\n\n一\n\n二\n").unwrap(), 1);
+        std::fs::write(root.join("Notes/a.md"), "# T\n\n一（本机）\n\n二\n").unwrap();
+        assert_eq!(store(root, "s", "Notes/a.md", "# T\n\n一\n\n二（远端）\n").unwrap(), 4);
+        assert_eq!(std::fs::read_to_string(root.join("Notes/a.md")).unwrap(), "# T\n\n一（本机）\n\n二（远端）\n");
+        assert_eq!(std::fs::read_dir(root.join("Notes")).unwrap().count(), 1, "合得上就不留副本");
+        assert_eq!(synced_paths(root, "s"), vec!["Notes/a.md".to_string()]);
+        assert!(synced_paths(root, "other").is_empty());
+    }
+
+    #[test]
+    fn deletions_never_propagate_on_mass_loss() {
+        assert!(!mass_loss(3, 4));
+        assert!(!mass_loss(21, 50));
+        assert!(mass_loss(21, 40));
+        let dir = tempfile::tempdir().unwrap(); let root = dir.path();
+        for i in 0..30 { store(root, "s", &format!("Notes/{i}.md"), "x").unwrap(); }
+        // 远端目录一下子空了（换了空库）：一篇都不删
+        assert_eq!(remote_gone(root, "s", &Default::default()), Err(30));
+        assert_eq!(synced_paths(root, "s").len(), 30);
+        // 只少两篇：本机没改过的那篇跟着删，本机改过的留着（改动胜过删除）
+        std::fs::write(root.join("Notes/1.md"), "本机改过").unwrap();
+        let now: std::collections::HashSet<String> = (2..30).map(|i| format!("Notes/{i}.md")).collect();
+        assert_eq!(remote_gone(root, "s", &now), Ok(vec!["Notes/0.md".to_string()]));
+        assert_eq!(synced_paths(root, "s").len(), 28);
+    }
+
+    /// 真服务器 + 两台桌面设备：新建、修改、并发改不同处、改同一处、删除、改名、删改冲突，全部走真实 HTTP。
+    #[tokio::test]
+    async fn two_devices_stay_in_sync_through_a_real_server() {
+        let sdir = tempfile::tempdir().unwrap();
+        let server_st = build_state(Vault::init(sdir.path(), "server").unwrap()).unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let server = format!("http://{}", listener.local_addr().unwrap());
+        let srv = tokio::spawn({ let r = router(server_st.clone()); async move { axum::serve(listener, r).await.unwrap(); } });
+        let device = |name: &str| {
+            let d = tempfile::tempdir().unwrap();
+            let mut st = Arc::try_unwrap(build_state(Vault::init(d.path(), name).unwrap()).unwrap()).ok().unwrap();
+            st.desktop = true;
+            (d, Arc::new(st))
+        };
+        let (adir, a) = device("A");
+        let (bdir, b) = device("B");
+        async fn sync(st: &Arc<AppState>, login: Value) -> Value {
+            let (code, body) = request(st, "POST", "/desktop/pull", login).await;
+            assert_eq!(code, StatusCode::OK, "{body}");
+            for _ in 0..500 {
+                let (_, job) = request(st, "GET", "/desktop/pull/status", json!({})).await;
+                if job["active"] == false { return job; }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            panic!("sync did not finish");
+        }
+        let login = json!({"server": server, "user": "admin", "pass": server_st.token});
+        let read = |root: &Path, p: &str| std::fs::read_to_string(root.join(p)).ok();
+        let names = |root: &Path| { let mut v: Vec<String> = local_docs(root); v.sort(); v };
+        let copies = |root: &Path| std::fs::read_dir(root.join("Notes")).unwrap().flatten()
+            .filter(|e| e.file_name().to_string_lossy().contains("冲突")).count();
+
+        // 新建：A 写，B 拉到
+        std::fs::write(adir.path().join("Notes/n.md"), "# N\n\n第一段\n\n第二段\n").unwrap();
+        assert_eq!(sync(&a, login.clone()).await["uploaded"], 1);
+        sync(&b, login.clone()).await;
+        assert_eq!(read(bdir.path(), "Notes/n.md").as_deref(), Some("# N\n\n第一段\n\n第二段\n"));
+
+        // 修改：B 改，A 跟着变
+        std::fs::write(bdir.path().join("Notes/n.md"), "# N\n\n第一段\n\n第二段（B 补）\n").unwrap();
+        sync(&b, json!({})).await;
+        sync(&a, json!({})).await;
+        assert_eq!(read(adir.path(), "Notes/n.md").as_deref(), Some("# N\n\n第一段\n\n第二段（B 补）\n"));
+
+        // 并发改不同段落：自动合并，三处一致，不留副本
+        std::fs::write(adir.path().join("Notes/n.md"), "# N\n\n第一段【A 改了】\n\n第二段（B 补）\n").unwrap();
+        std::fs::write(bdir.path().join("Notes/n.md"), "# N\n\n第一段\n\n第二段（B 补）【B 又改】\n").unwrap();
+        sync(&a, json!({})).await;
+        let job = sync(&b, json!({})).await;
+        assert_eq!(job["merged"], 1, "{job}");
+        sync(&a, json!({})).await;
+        let merged = "# N\n\n第一段【A 改了】\n\n第二段（B 补）【B 又改】\n";
+        assert_eq!(read(adir.path(), "Notes/n.md").as_deref(), Some(merged));
+        assert_eq!(read(bdir.path(), "Notes/n.md").as_deref(), Some(merged));
+        assert_eq!(read(sdir.path(), "Notes/n.md").as_deref(), Some(merged));
+        assert_eq!(copies(adir.path()) + copies(bdir.path()) + copies(sdir.path()), 0);
+
+        // 改到同一处：合不了，各存副本，谁的都不丢；副本不会每轮重复上传
+        std::fs::write(adir.path().join("Notes/n.md"), "# N（A 的标题）\n\n第一段【A 改了】\n\n第二段（B 补）【B 又改】\n").unwrap();
+        std::fs::write(bdir.path().join("Notes/n.md"), "# N（B 的标题）\n\n第一段【A 改了】\n\n第二段（B 补）【B 又改】\n").unwrap();
+        sync(&a, json!({})).await;
+        let job = sync(&b, json!({})).await;
+        assert_eq!(job["push_conflicts"], 1, "{job}");
+        assert!(copies(bdir.path()) == 1 && copies(sdir.path()) == 1);
+        let again = sync(&b, json!({})).await;
+        assert_eq!(again["uploaded"], 0, "冲突副本已在服务器上，不再重传：{again}");
+        // 人整理掉冲突：B 删掉远端版副本，把主文档定稿
+        for e in std::fs::read_dir(bdir.path().join("Notes")).unwrap().flatten() {
+            if e.file_name().to_string_lossy().contains("冲突") { std::fs::remove_file(e.path()).unwrap(); }
+        }
+        sync(&b, json!({})).await;
+        sync(&a, json!({})).await;
+
+        // 删除：B 删一篇，服务器和 A 都跟着删（都进回收站）
+        std::fs::write(adir.path().join("Notes/tmp.md"), "# 临时\n").unwrap();
+        sync(&a, json!({})).await;
+        sync(&b, json!({})).await;
+        std::fs::remove_file(bdir.path().join("Notes/tmp.md")).unwrap();
+        assert_eq!(sync(&b, json!({})).await["deleted"], 1);
+        assert!(!sdir.path().join("Notes/tmp.md").exists());
+        assert_eq!(sync(&a, json!({})).await["removed"], 1);
+        assert!(!adir.path().join("Notes/tmp.md").exists());
+        assert!(adir.path().join(".litmus/local/trash/Notes/tmp.md").exists(), "本机跟着删也进回收站");
+
+        // 改名：A 改名，B 只剩新名
+        std::fs::rename(adir.path().join("Notes/n.md"), adir.path().join("Notes/renamed.md")).unwrap();
+        sync(&a, json!({})).await;
+        sync(&b, json!({})).await;
+        assert_eq!(names(bdir.path()), names(adir.path()));
+        assert!(read(bdir.path(), "Notes/renamed.md").is_some() && read(bdir.path(), "Notes/n.md").is_none());
+
+        // 删改冲突：A 删，B 同时改 → 改动胜过删除，A 拿回 B 的新版
+        std::fs::write(bdir.path().join("Notes/renamed.md"), "# 还要留着\n\nB 刚写的\n").unwrap();
+        sync(&b, json!({})).await;
+        std::fs::remove_file(adir.path().join("Notes/renamed.md")).unwrap();
+        let job = sync(&a, json!({})).await;
+        assert_eq!(job["deleted"], 0, "{job}");
+        assert_eq!(read(adir.path(), "Notes/renamed.md").as_deref(), Some("# 还要留着\n\nB 刚写的\n"));
+        assert_eq!(read(sdir.path(), "Notes/renamed.md").as_deref(), Some("# 还要留着\n\nB 刚写的\n"));
+        srv.abort();
     }
 
     #[test]

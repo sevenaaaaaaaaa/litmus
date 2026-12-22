@@ -57,6 +57,8 @@ pub struct AppState {
     pub desktop: bool,
     /// 远端拉取的后台任务状态：结构秒回，正文流式拉取，前端轮询进度。
     pub pull: Arc<Mutex<PullJob>>,
+    /// 本机保存 / 删除 / 改名、窗口回到前台时叫醒自动同步（桌面独占）。
+    pub sync_kick: Arc<tokio::sync::Notify>,
     /// 密向量重建任务状态（/rag/status 秒回，进度可轮询）。
     pub rag: Arc<RagJob>,
     /// 备份任务状态（/backup/status）。
@@ -100,6 +102,13 @@ pub struct PullJob {
     uploaded: usize,
     push_conflicts: usize,
     push_failed: usize,
+    /// 两边都改过、改的地方不重叠，自动合成一版的篇数（推、拉两阶段合计）
+    merged: usize,
+    /// 本机删掉 / 改名走、已跟着删掉远端的篇数；远端删掉、本机跟着移进回收站的篇数
+    deleted: usize,
+    removed: usize,
+    /// 这一轮是自动同步（启动 / 定时 / 保存后 / 回到前台）而不是手点的
+    auto: bool,
     bytes: u64,
     error: String,
     started: u64,
@@ -124,6 +133,10 @@ fn pull_json(j: &PullJob) -> Value {
         "uploaded": j.uploaded,
         "push_conflicts": j.push_conflicts,
         "push_failed": j.push_failed,
+        "merged": j.merged,
+        "deleted": j.deleted,
+        "removed": j.removed,
+        "auto": j.auto,
         "bytes": j.bytes,
         "error": j.error,
         "started": j.started,
@@ -438,6 +451,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/desktop/pull", post(desktop_pull))
         .route("/desktop/pull/cancel", post(desktop_pull_cancel))
         .route("/desktop/pull/status", get(desktop_pull_status))
+        .route("/desktop/pull/kick", post(desktop_pull_kick))
         .route("/organize/plan", post(organize_plan))
         .route("/organize/apply", post(organize_apply))
         .route("/git/status", get(git_status))
@@ -671,6 +685,7 @@ async fn move_doc(State(st): State<Arc<AppState>>, h: HeaderMap, body: Bytes) ->
     field::carry_position(&k.vault.root, &from, &to);
     comments_follow(&k.vault.root, &from, &to);
     let _ = k.sync_all();
+    if st.desktop { st.sync_kick.notify_one(); }
     Json(json!({ "from": from, "to": to, "relinked": relinked })).into_response()
 }
 
@@ -749,6 +764,7 @@ async fn move_dir(State(st): State<Arc<AppState>>, h: HeaderMap, body: Bytes) ->
     field::carry_prefix(&k.vault.root, &from, &to);
     comments_follow(&k.vault.root, &from, &to);
     let _ = k.sync_all();
+    if st.desktop { st.sync_kick.notify_one(); }
     Json(json!({ "from": from, "to": to, "relinked": relinked })).into_response()
 }
 
@@ -2675,6 +2691,7 @@ async fn put_doc(
             // 告诉同时开着这篇的其他人：刚存了一版（发起的那一端按 from 跳过）
             let from = h.get("x-litmus-peer").and_then(|v| v.to_str().ok()).and_then(|v| v.parse::<u64>().ok());
             st.hub.broadcast(&json!({ "type": "saved", "from": from, "data": { "type": "saved", "path": path, "hash": hash } }));
+            if st.desktop { st.sync_kick.notify_one(); }
             Json(json!({ "written": path, "html": html, "hash": hash, "source": saved })).into_response()
         }
         Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, e).into_response(),
@@ -2698,6 +2715,16 @@ async fn delete_doc(
     if !abs.exists() {
         return err(StatusCode::NOT_FOUND, "not found").into_response();
     }
+    // 跨设备同步：带了 x-base-hash（「我删的是这一版」）而这篇已被别处改过，就不删，交回现内容（改动胜过删除）
+    if let Some(base) = h.get("x-base-hash").and_then(|v| v.to_str().ok()).filter(|v| !v.is_empty()) {
+        if let Ok(cur) = std::fs::read_to_string(&abs) {
+            let ch = kernel_core::Cas::hash_hex(cur.as_bytes());
+            if ch != base {
+                return (StatusCode::CONFLICT, Json(json!({ "error": "这篇刚被别处改过，没有删", "conflict": true, "source": cur, "hash": ch }))).into_response();
+            }
+        }
+    }
+    if st.desktop { st.sync_kick.notify_one(); }
     let days = k.vault.config.trash_days.unwrap_or(30);
     let _ = trash_purge_expired(&k.vault.root, days);
     let mut entries = trash_load(&k.vault.root);
@@ -3087,6 +3114,7 @@ pub fn build_state(vault: Vault) -> anyhow::Result<Arc<AppState>> {
         memo_cache: Arc::new(Mutex::new(None)),
         desktop: std::env::var("LITMUS_DESKTOP").or_else(|_| std::env::var("THIRDC_DESKTOP")).map(|v| v == "1").unwrap_or(false),
         pull: Arc::new(Mutex::new(PullJob::default())),
+        sync_kick: Arc::new(tokio::sync::Notify::new()),
         rag: Arc::new(RagJob::default()),
         backup: Arc::new(BackupJob::default()),
         pair: Arc::new(Mutex::new(Vec::new())),
@@ -3104,6 +3132,7 @@ pub async fn serve_listener(
     listener: tokio::net::TcpListener,
     state: Arc<AppState>,
 ) -> anyhow::Result<()> {
+    if state.desktop { spawn_auto_sync(state.clone()); }
     // 启动预热：后台分批全量同步（每批 2000 篇，批间释放内核锁），
     // 把首次点开文档的冷同步挪到 daemon 起步时，用户登录后即是热路径。
     let preheat = state.kernel.clone();
@@ -8573,10 +8602,19 @@ async fn read_docs_list(resp: reqwest::Response) -> Result<Vec<String>, RemoteFa
 async fn desktop_pull(State(st): State<Arc<AppState>>, h: HeaderMap, body: Bytes) -> impl IntoResponse {
     if let Err(e) = check_token(&st, &h) { return e.into_response(); }
     if let Err(e) = desktop_guard(&st) { return e.into_response(); }
-    if let Err(e) = offline_guard(&st, "同步远端知识库") { return e.into_response(); }
+    let req: Value = serde_json::from_slice(&body).unwrap_or(json!({}));
+    match start_sync(&st, req).await {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => e.into_response(),
+    }
+}
+
+/// 一轮双向同步的同步阶段（手点「获取最新内容」与自动同步共用）：登录、读远端目录与清单，
+/// 然后把推 / 删 / 拉交给后台 `run_sync`。`req.auto=true` 表示自动触发。
+async fn start_sync(st: &Arc<AppState>, req: Value) -> Result<Value, (StatusCode, Json<Value>)> {
+    offline_guard(st, "同步远端知识库")?;
     let root = { st.kernel.lock().unwrap().vault.root.clone() };
     let saved = remote::account(&root);
-    let req: Value = serde_json::from_slice(&body).unwrap_or(json!({}));
     let mut server = req.get("server").and_then(|v| v.as_str()).or_else(|| saved.get("server").and_then(|v| v.as_str())).unwrap_or("").trim().trim_end_matches('/').trim_end_matches("/field").to_string();
     // 直接填 nownexts.com/litmus 也认：没写协议就补 https://
     if !server.is_empty() && !server.starts_with("http://") && !server.starts_with("https://") {
@@ -8593,17 +8631,18 @@ async fn desktop_pull(State(st): State<Arc<AppState>>, h: HeaderMap, body: Bytes
         matches!(u.scheme(), "http" | "https") && u.host_str().is_some()
         && u.username().is_empty() && u.password().is_none() && u.query().is_none() && u.fragment().is_none());
     if !valid_server {
-        return err(StatusCode::BAD_REQUEST, "服务器地址需以 http(s):// 开头").into_response();
+        return Err(err(StatusCode::BAD_REQUEST, "服务器地址需以 http(s):// 开头"));
     }
+    let auto = req.get("auto").and_then(|v| v.as_bool()).unwrap_or(false);
     // 已有任务在跑：回报当前进度，避免并发重复写文件
     {
         let mut j = st.pull.lock().unwrap();
         if j.active {
             let snap = pull_json(&j);
             let total = j.total;
-            return Json(json!({"ok": true, "already": true, "server": j.server, "user": j.user, "total": total, "job": snap})).into_response();
+            return Ok(json!({"ok": true, "already": true, "server": j.server, "user": j.user, "total": total, "job": snap}));
         }
-        *j = PullJob { active: true, phase: "connecting".into(), server: server.clone(), user: user.clone(), ..Default::default() };
+        *j = PullJob { active: true, phase: "connecting".into(), server: server.clone(), user: user.clone(), auto, ..Default::default() };
     }
     let mut reservation = PullReservation(st.pull.clone(), true);
     let client = match reqwest::Client::builder()
@@ -8613,50 +8652,35 @@ async fn desktop_pull(State(st): State<Arc<AppState>>, h: HeaderMap, body: Bytes
         .build()
     {
         Ok(c) => c,
-        Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, e).into_response(),
+        Err(e) => return Err(err(StatusCode::INTERNAL_SERVER_ERROR, e)),
     };
     // ⓪ 没有 token 时用账号密码在本机侧登录（避免浏览器跨域）
     if rtoken.is_empty() {
         let pass = req.get("pass").and_then(|v| v.as_str()).unwrap_or("");
         if user.is_empty() || pass.is_empty() {
-            return err(StatusCode::BAD_REQUEST, "需要账号密码或 token").into_response();
+            return Err(err(StatusCode::BAD_REQUEST, "需要账号密码或 token"));
         }
         let resp = client.post(format!("{server}/auth/login"))
             .json(&json!({"username": user, "password": pass})).send().await;
         let j: Value = match resp {
             Ok(r) => match read_json(r, "登录").await {
                 Ok(v) => v,
-                Err(f) => return remote_fail(f, &server).into_response(),
+                Err(f) => return Err(remote_fail(f, &server)),
             },
-            Err(e) => return err(StatusCode::BAD_GATEWAY, format!("连接登录接口失败：{e}")).into_response(),
+            Err(e) => return Err(err(StatusCode::BAD_GATEWAY, format!("连接登录接口失败：{e}"))),
         };
         match j.get("token").and_then(|t| t.as_str()) {
             Some(t) if !t.is_empty() => rtoken = t.to_string(),
             _ => {
                 let msg = j.get("error").and_then(|e| e.as_str()).unwrap_or("账号或密码错误");
-                return err(StatusCode::BAD_REQUEST, format!("登录失败：{msg}")).into_response();
+                return Err(err(StatusCode::BAD_REQUEST, format!("登录失败：{msg}")));
             }
         }
     }
     // ① 拉文档列表（结构）
     // 用 x-litmus-token 而非 Authorization: Bearer——部分宝塔/WAF 会拦截带 Bearer 的请求
     // 并返回 200 HTML 挑战页（表现为「解析列表失败」）。服务端两种头都认。
-    let list = match client.get(format!("{server}/docs"))
-        .header(reqwest::header::ACCEPT, "application/json")
-        .header("x-litmus-token", &rtoken).send().await
-    {
-        Ok(r) if r.status() == StatusCode::UNAUTHORIZED => return err(StatusCode::BAD_REQUEST, "远端登录已失效，请退出登录后重新登录").into_response(),
-        Ok(r) => r,
-        Err(e) => return err(StatusCode::BAD_GATEWAY, format!("连接失败：{e}")).into_response(),
-    };
-    // 非 2xx 也要读正文：WAF / 登录页会回 403 的网页，这时要给「手动打开」的备选而不是一句「远端拒绝」。
-    let list_status = list.status();
-    let docs: Vec<String> = match read_docs_list(list).await {
-        Ok(v) => v,
-        Err(f) if f.web_page => return remote_fail(f, &server).into_response(),
-        Err(f) if !list_status.is_success() => return err(StatusCode::BAD_GATEWAY, format!("远端拒绝（HTTP {list_status}）：{}", f.msg)).into_response(),
-        Err(f) => return err(StatusCode::BAD_GATEWAY, f.msg).into_response(),
-    };
+    let docs = fetch_remote_docs(&client, &server, &rtoken).await?;
     // Validate all remote paths before any filesystem operation.
     let mut docs: Vec<String> = docs.into_iter().filter(|p| remote::valid_path(p)).collect();
     docs.sort(); docs.dedup();
@@ -8707,7 +8731,7 @@ async fn desktop_pull(State(st): State<Arc<AppState>>, h: HeaderMap, body: Bytes
         let _k = st.kernel.lock().unwrap();
         match remote::remember(&root, &server, &user, &rtoken) {
             Ok(saved) => saved,
-            Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, format!("保存登录失败：{e}")).into_response(),
+            Err(e) => return Err(err(StatusCode::INTERNAL_SERVER_ERROR, format!("保存登录失败：{e}"))),
         }
     };
     // ③ 初始化任务并后台流式拉正文
@@ -8720,6 +8744,7 @@ async fn desktop_pull(State(st): State<Arc<AppState>>, h: HeaderMap, body: Bytes
             user: user.clone(),
             total,
             dirs,
+            auto,
             started: now_secs(),
             ..Default::default()
         };
@@ -8732,11 +8757,31 @@ async fn desktop_pull(State(st): State<Arc<AppState>>, h: HeaderMap, body: Bytes
     tokio::spawn(async move { run_sync(st2, root2, client, server2, rtoken2, pending, manifest).await; });
 
     let snap = pull_json(&st.pull.lock().unwrap());
-    Json(json!({
+    Ok(json!({
         "ok": true, "started": true, "token_saved": token_saved,
         "server": server, "user": user, "total": total, "folders": dirs,
         "job": snap,
-    })).into_response()
+    }))
+}
+
+/// 远端全部文档路径（`/docs`）。推送后重取一次用来判定「远端删了哪些」。
+async fn fetch_remote_docs(client: &reqwest::Client, server: &str, rtoken: &str) -> Result<Vec<String>, (StatusCode, Json<Value>)> {
+    let list = match client.get(format!("{server}/docs"))
+        .header(reqwest::header::ACCEPT, "application/json")
+        .header("x-litmus-token", rtoken).send().await
+    {
+        Ok(r) if r.status() == StatusCode::UNAUTHORIZED => return Err(err(StatusCode::BAD_REQUEST, "远端登录已失效，请退出登录后重新登录")),
+        Ok(r) => r,
+        Err(e) => return Err(err(StatusCode::BAD_GATEWAY, format!("连接失败：{e}"))),
+    };
+    // 非 2xx 也要读正文：WAF / 登录页会回 403 的网页，这时要给「手动打开」的备选而不是一句「远端拒绝」。
+    let list_status = list.status();
+    match read_docs_list(list).await {
+        Ok(v) => Ok(v),
+        Err(f) if f.web_page => Err(remote_fail(f, server)),
+        Err(f) if !list_status.is_success() => Err(err(StatusCode::BAD_GATEWAY, format!("远端拒绝（HTTP {list_status}）：{}", f.msg))),
+        Err(f) => Err(err(StatusCode::BAD_GATEWAY, f.msg)),
+    }
 }
 
 /// 用恢复码解锁本机凭证库（凭证库锁在另一台设备上时），解锁后可重新登录保存 token。
@@ -8778,8 +8823,9 @@ async fn sync_manifest(State(st): State<Arc<AppState>>, h: HeaderMap) -> impl In
             let Ok(meta) = std::fs::metadata(root.join(&rel)) else { continue; };
             let mtime = meta.modified().ok()
                 .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                .map(|d| d.as_secs()).unwrap_or(0);
-            items.push(json!({"path": p, "fp": format!("{}:{}", meta.len(), mtime)}));
+                .unwrap_or_default();
+            // 「大小:秒:纳秒」：第二段仍是秒（客户端按它排序 / 筛天数），纳秒防同一秒内改成同样长度被当成没变
+            items.push(json!({"path": p, "fp": format!("{}:{}:{}", meta.len(), mtime.as_secs(), mtime.subsec_nanos())}));
         }
         Ok(json!({"docs": items, "count": items.len()}))
     }).await;
@@ -8807,7 +8853,7 @@ async fn desktop_pull_status(State(st): State<Arc<AppState>>, h: HeaderMap) -> i
     Json(pull_json(&j)).into_response()
 }
 
-/// 后台拉取正文：浅层优先、并发 8、单个失败重试一次，每 300 篇合入一次索引。
+/// 后台同步：推本机改动 → 双向传播删除 / 改名 → 拉远端改动（并发 8、单个失败重试一次、分批合入索引）。
 async fn run_sync(
     st: Arc<AppState>,
     root: std::path::PathBuf,
@@ -8818,8 +8864,9 @@ async fn run_sync(
     manifest: std::collections::HashMap<String, String>,
 ) {
     let manifest = std::sync::Arc::new(manifest);
+    let cancelled = |st: &Arc<AppState>| st.pull.lock().unwrap().cancel;
     // ① 推：本机改动先上服务器。推先于拉，冲突判定用同一份清单快照与基线：
-    //    远端没动 → 本机版本接替远端；两边都改过 → 本机版本以「本机冲突副本」另传，
+    //    远端没动 → 本机版本接替远端；两边都改过 → 先试三方合并，合不了再以「本机冲突副本」另传，
     //    远端原文不动，随后拉取再把远端版本存成本地冲突副本。绝不静默覆盖。
     let locals = remote::local_docs(&root);
     {
@@ -8827,38 +8874,76 @@ async fn run_sync(
         j.phase = "push".into();
         j.total = locals.len();
     }
-    let mut pushing = futures_util::stream::iter(locals.into_iter().map(|path: String| {
-        let client = client.clone();
-        let server = server.clone();
-        let rtoken = rtoken.clone();
-        let root = root.clone();
-        let manifest = manifest.clone();
-        async move { remote::push_one(&client, &server, &rtoken, &root, &path, &manifest).await }
-    }))
-    .buffer_unordered(8);
+    let push = |paths: Vec<String>| {
+        let (client, server, rtoken, root, manifest) = (client.clone(), server.clone(), rtoken.clone(), root.clone(), manifest.clone());
+        futures_util::stream::iter(paths.into_iter().map(move |path: String| {
+            let (client, server, rtoken, root, manifest) = (client.clone(), server.clone(), rtoken.clone(), root.clone(), manifest.clone());
+            async move { remote::push_one(&client, &server, &rtoken, &root, &path, &manifest).await }
+        }))
+        .buffer_unordered(8)
+    };
+    let count_push = |j: &mut PullJob, code: u8, bytes: u64| match code {
+        1 => { j.uploaded += 1; j.bytes += bytes; }
+        3 => { j.uploaded += 1; j.push_conflicts += 1; }
+        4 => { j.uploaded += 1; j.merged += 1; j.bytes += bytes; }
+        2 => j.push_failed += 1,
+        _ => {}
+    };
+    let mut pushing = push(locals);
     while let Some((code, bytes)) = pushing.next().await {
-        {
-            let mut j = st.pull.lock().unwrap();
-            if j.cancel { break; }
-            j.done += 1;
-            match code {
-                1 => { j.uploaded += 1; j.bytes += bytes; }
-                3 => { j.uploaded += 1; j.push_conflicts += 1; }
-                2 => j.push_failed += 1,
-                _ => {}
+        let mut j = st.pull.lock().unwrap();
+        if j.cancel { break; }
+        j.done += 1;
+        count_push(&mut j, code, bytes);
+    }
+    drop(pushing);
+    // ② 删：本机删掉 / 改名走的已同步文档，远端没被别处改过才跟着删（进远端回收站）
+    let mut deleted_here = std::collections::HashSet::new();
+    if !cancelled(&st) {
+        match remote::local_gone(&root, &server) {
+            Ok(gone) if !gone.is_empty() => {
+                st.pull.lock().unwrap().phase = "delete".into();
+                for (p, code) in remote::push_deletions(&client, &server, &rtoken, &root, gone).await {
+                    let mut j = st.pull.lock().unwrap();
+                    match code { 1 => { j.deleted += 1; deleted_here.insert(p); } 2 => j.push_failed += 1, _ => {} }
+                }
             }
+            Ok(_) => {}
+            Err(n) => st.pull.lock().unwrap().error = format!("本机一下子少了 {n} 篇已同步的笔记，像是库没挂好，这次没有删远端（确是你删的就分几次删）"),
         }
     }
-    // ② 拉：远端改动到本机（推完的篇目下轮指纹自愈，本轮直接跳过）
+    // ③ 远端删掉 / 改名走的：推完重取远端目录，同步过而远端已没有、本机也没改过的移进本机回收站
+    let mut remote_now: Option<std::collections::HashSet<String>> = None;
+    let mut removed_paths = Vec::new();
+    if !cancelled(&st) {
+        if let Ok(list) = fetch_remote_docs(&client, &server, &rtoken).await {
+            let now: std::collections::HashSet<String> = list.into_iter().filter(|p| remote::valid_path(p)).collect();
+            match remote::remote_gone(&root, &server, &now) {
+                Ok(gone) => {
+                    let mut k = st.kernel.lock().unwrap();
+                    for p in gone {
+                        if trash_move(&mut k, &p, false).is_ok() { removed_paths.push(p); }
+                    }
+                    if !removed_paths.is_empty() { let _ = k.sync_all(); }
+                }
+                Err(n) => st.pull.lock().unwrap().error = format!("远端一下子少了 {n} 篇，像是服务器换了库，这次没有删本机"),
+            }
+            remote_now = Some(now);
+        }
+    }
+    // ④ 拉：远端改动到本机（刚删掉的、远端已不在的跳过；推完的篇目下轮指纹自愈）
+    let ordered: Vec<String> = docs.into_iter()
+        .filter(|p| remote::valid_path(p) && !deleted_here.contains(p))
+        .filter(|p| remote_now.as_ref().is_none_or(|now| now.contains(p)))
+        .collect();
     {
         let mut j = st.pull.lock().unwrap();
+        j.removed = removed_paths.len();
         j.done = 0;
-        j.total = docs.len();
+        j.total = ordered.len();
         j.phase = "content".into();
     }
-    // 先处理最近的（desktop_pull 已按远端 mtime 倒序）；并发 8 只受网络约束，不持内核锁。
-    let ordered: Vec<String> = docs.into_iter().filter(|p| remote::valid_path(p)).collect();
-
+    // 先处理最近的（start_sync 已按远端 mtime 倒序）；并发 8 只受网络约束，不持内核锁。
     let mut stream = futures_util::stream::iter(ordered.into_iter().map(|path| {
         let client = client.clone();
         let server = server.clone();
@@ -8866,12 +8951,14 @@ async fn run_sync(
         let root = root.clone();
         let st = st.clone();
         let manifest = manifest.clone();
-        async move { pull_one(&st, &client, &server, &rtoken, &root, &path, &manifest).await }
+        async move { let r = pull_one(&st, &client, &server, &rtoken, &root, &path, &manifest).await; (path, r) }
     }))
     .buffer_unordered(8);
 
     let mut since_sync = 0usize;
-    while let Some((code, bytes)) = stream.next().await {
+    let mut written = Vec::new();
+    let mut merged_in_pull = Vec::new();
+    while let Some((path, (code, bytes))) = stream.next().await {
         {
             let mut j = st.pull.lock().unwrap();
             if j.cancel { break; }
@@ -8880,16 +8967,39 @@ async fn run_sync(
                 1 => { j.pulled += 1; j.bytes += bytes; }
                 2 => j.failed += 1,
                 3 => { j.pulled += 1; j.conflicts += 1; j.bytes += bytes; }
+                4 => { j.pulled += 1; j.merged += 1; j.bytes += bytes; }
                 _ => j.skipped += 1,
             }
         }
+        if matches!(code, 1 | 4) { written.push(path.clone()); }
+        if code == 4 { merged_in_pull.push(path); }
         since_sync += 1;
         if since_sync >= 500 {
             since_sync = 0;
             sync_incremental(&st).await;
         }
     }
+    drop(stream);
+    // ⑤ 拉的时候合并出来的版本当轮就推回远端，别的设备下一轮就能拿到
+    if !merged_in_pull.is_empty() && !cancelled(&st) {
+        let mut again = push(merged_in_pull);
+        while let Some((code, bytes)) = again.next().await {
+            let mut j = st.pull.lock().unwrap();
+            if code == 4 { j.merged += 1; }
+            count_push(&mut j, if code == 4 { 1 } else { code }, bytes);
+        }
+    }
     sync_incremental(&st).await;
+    // 开着的页面跟着变：正在看的那篇换上新版，场上重排
+    for p in &written {
+        if let Ok(src) = std::fs::read(root.join(p)) {
+            let hash = kernel_core::Cas::hash_hex(&src);
+            st.hub.broadcast(&json!({ "type": "saved", "from": null, "data": { "type": "saved", "path": p, "hash": hash } }));
+        }
+    }
+    if !written.is_empty() || !removed_paths.is_empty() {
+        st.hub.broadcast(&json!({ "type": "synced", "from": null, "data": { "type": "synced", "written": written.len(), "removed": removed_paths.len() } }));
+    }
 
     let mut j = st.pull.lock().unwrap();
     j.active = false;
@@ -8911,7 +9021,45 @@ async fn run_sync(
     audit_log(&root.join(".litmus/local"), "desktop-pull", &snap);
 }
 
-/// 单篇拉取：0=跳过(相同/非 Notes)，1=已写入，2=失败。失败重试一次。
+/// 叫醒自动同步（窗口回到前台时前端调一下）。
+async fn desktop_pull_kick(State(st): State<Arc<AppState>>, h: HeaderMap) -> impl IntoResponse {
+    if let Err(e) = check_token(&st, &h) { return e.into_response(); }
+    if let Err(e) = desktop_guard(&st) { return e.into_response(); }
+    st.sync_kick.notify_one();
+    Json(json!({"ok": true})).into_response()
+}
+
+/// 自动同步（桌面独占）：启动后一轮，之后每隔 `LITMUS_SYNC_INTERVAL` 秒（缺省 60，0 = 关掉自动同步）一轮；
+/// 本机保存 / 删除 / 改名后 3 秒、窗口回到前台时也各来一轮。没登录远端、私密模式、已有一轮在跑就跳过。
+fn spawn_auto_sync(st: Arc<AppState>) {
+    let every = std::env::var("LITMUS_SYNC_INTERVAL").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(60);
+    if every == 0 { return; }
+    tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+        loop {
+            let root = { st.kernel.lock().unwrap().vault.root.clone() };
+            let connected = remote::token(&root).is_some()
+                && remote::account(&root).get("server").and_then(|v| v.as_str()).is_some_and(|s| !s.is_empty());
+            if connected && !st.pull.lock().unwrap().active && !private_mode(&st) {
+                if let Err((_, Json(e))) = start_sync(&st, json!({"auto": true})).await {
+                    let mut j = st.pull.lock().unwrap();
+                    if !j.active {
+                        j.phase = "error".into();
+                        j.auto = true;
+                        j.finished = now_secs();
+                        j.error = format!("自动同步没成：{}", e.get("error").and_then(|v| v.as_str()).unwrap_or("连不上服务器"));
+                    }
+                }
+            }
+            tokio::select! {
+                _ = tokio::time::sleep(std::time::Duration::from_secs(every)) => {}
+                _ = st.sync_kick.notified() => tokio::time::sleep(std::time::Duration::from_secs(3)).await,
+            }
+        }
+    });
+}
+
+/// 单篇拉取：0=跳过(相同/非 Notes)，1=已写入，2=失败，3=另存远端冲突副本，4=与本机改动合并。失败重试一次。
 async fn pull_one(
     st: &Arc<AppState>,
     client: &reqwest::Client,
