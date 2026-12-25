@@ -894,6 +894,7 @@ body.god .pv{display:block!important;max-height:none;height:100%;border-left:0;p
         <tr><td>Agent 记忆</td><td>/记忆；/记住 加一句话</td></tr>
         <tr><td>数据源</td><td>/数据源：下载、文稿、截图、各处的 md、Claude Code / Codex 会话、LinkTo 等连接器、Google、任意 JSON 接口；原处索引（虚线圈），打开后移进库、复制进库或先学习</td></tr>
         <tr><td>GitHub、Notion、Sanity、OpenFlow、MFlow、WebsFlow、PayFlow、inFlow</td><td>/数据源 → 手动添加：接进来（原处索引）；阅读页「更多」→ 发到…：发回去（GitHub 提交、Notion 新建子页面、Sanity 草稿、OpenFlow 草稿文章、MFlow 选题队列、WebsFlow 按这篇做新页面、inFlow 写进工作区记忆；PayFlow 只读），都要确认</td></tr>
+        <tr><td>OpenFlow 协同工作台</td><td>/openflow：用 60 秒配对码或 litmus://connect 深链绑定后，支持三库批量发文管理（文章/知识/页面）、双向知识与画布推拉（含 ProDeck / Offer / WebsFlow / MFlow / Campaign 与邮件管道），以及 litmus://note/ 反跳深链</td></tr>
         <tr><td>本机模型、私密模式</td><td>/私密 或 /本机模型：找这台电脑上的 Ollama、LM Studio，一键换成本机模型和嵌入（「找」「问」也按意思召回）；私密模式下要出网的事一律不做</td></tr>
         <tr><td>终端（桌面 App）</td><td>/终端 或 Ctrl+`：在下面开一个真终端，默认在库的文件夹里；收起不断、可开几个；「存成笔记」把选中的输出存成一篇</td></tr>
         <tr><td>全盘索引（桌面 App）</td><td>/全盘：这台电脑上的文件按名字和内容找；打开后「找」的时候顺带给出电脑上的结果，值得的「收进库里」。索引只在这台电脑上</td></tr>
@@ -2588,6 +2589,7 @@ const CMDS = [
   ['/区域', '给场上的区域改名（也可以双击区域名）', openRegions],
   ['/分享', '发出过的加密分享，可撤回', openShares],
   ['/数据源', '把下载、文稿、截图、各处的 md、agent 会话、LinkTo、Google 接进来（原处索引，导入才进库）', () => openSources()],
+  ['/openflow', 'OpenFlow 协同：三库批量发文管理、双向知识/画布推拉、配对与深链', () => openOpenFlow()],
   ['/学习', '学正在读的这篇：合上原文，一节一节用自己的话讲', () => startLearn(reading)],
   ['/复习', '今天该复习的题和文档：一题一题过，记得牢的隔得久', openReview],
   ['/出题', '给正在读的这篇出几道复习题（配了模型由模型出，没配按规则出）', () => reading ? openQuestions(reading) : toast('先打开一篇')],
@@ -2996,7 +2998,10 @@ $('s-more').onclick = () => {
     {label:'阅读风格…', run:pickStyle},
     '-',
     {label:'发布为公开网页', run:() => publishDoc(n)},
-    ...(isMd ? [{label:'发到 GitHub / Notion / OpenFlow / WebsFlow / inFlow…', run:() => sendOut(n)}] : []),
+    ...(isMd ? [
+      {label:'OpenFlow 发文 / 画布发射…', run:() => openOpenFlow('publish', n)},
+      {label:'发到 GitHub / Notion / OpenFlow / WebsFlow / inFlow…', run:() => sendOut(n)}
+    ] : []),
     {label:'加密分享…', run:() => shareDoc(n)},
     '-',
     {label:'学这一篇（费曼复述）', run:() => startLearn(n)},
@@ -5944,6 +5949,494 @@ loadAiInfo();
 pollJobs();
 
 
+/* ═══════════ OpenFlow 协同工作台：配对、三库批量发文、双向知识/画布推拉与深链 ═══════════ */
+let ofState = {tab:'library', status:null, lib:null, libFilter:{library:'all', status:'', project_id:'', q:''}, libSel:new Set(), pullPreview:null, docPath:'', connectUri:''};
+const OF_LIB_NAME = {all:'全部', articles:'文章库', knowledge:'知识库', pages:'页面库'};
+const OF_KIND_NAME = {project_doc:'项目文档', prodeck_project:'ProDeck', canvas_snapshot:'画布快照', weekly_review:'经营周报', verified_playbook:'已验证打法', knowledge:'知识', article:'文章', clip:'剪藏'};
+const OF_INTENT_OPTS = [
+  ['note', '知识笔记（同步进 RAG 知识库 / 项目文档）'],
+  ['offer_draft', 'Offer 草案（创建商品/服务包草稿）'],
+  ['websflow_canvas', 'WebsFlow 页面画布（生成/更新落地页草稿）'],
+  ['mflow_canvas', 'MFlow 看板画布（拆分主题进内容生产池）'],
+  ['prodeck_doc', 'ProDeck 项目文档（同步版本化动态项目）'],
+  ['campaign_canvas', 'Campaign 增长画布（生成战役与编排画布草稿）'],
+];
+
+async function openOpenFlow(tab, docNode, connectUri){
+  if (tab) ofState.tab = tab;
+  if (docNode && docNode.p) ofState.docPath = docNode.p;
+  else if (!ofState.docPath && reading && reading.p) ofState.docPath = reading.p;
+  if (connectUri) ofState.connectUri = connectUri;
+  const box = openPanel('OpenFlow 协同工作台', '<span class="thinking"><i></i><i></i><i></i> 正在检查 OpenFlow 连接状态</span>');
+  $('panel').querySelector('.pbox').style.width = 'min(920px,100%)';
+  try {
+    ofState.status = await api('/connectors/openflow/status');
+  } catch(e){
+    ofState.status = {linked:false, connected:false, error:e.message || String(e)};
+  }
+  renderOpenFlow();
+}
+
+function ofLocalMdDocs(){
+  return nodes.filter(n => !n.ext && n.p && n.p.endsWith('.md')).sort((a, b) => (b.m || 0) - (a.m || 0));
+}
+
+function renderOpenFlow(){
+  const box = $('p-body');
+  if (!box || $('panel').hidden) return;
+  const st = ofState.status || {};
+  const linked = !!st.linked;
+  const connected = !!st.connected;
+  const scopes = Array.isArray(st.scopes) ? st.scopes : [];
+  const statusLine = connected
+    ? '<span class="ok">已连接：<b>' + esc(st.site_name || 'OpenFlow') + '</b></span> · ' + esc(st.site_url || '') + ' · 设备：' + esc(st.device || 'Litmus') + (scopes.length ? '<br><small>权限：' + esc(scopes.join(', ')) + '</small>' : '')
+    : linked
+      ? '<span class="bad">' + (st.revoked ? '凭据已被撤销或过期' : '连接异常') + '</span>：' + esc(st.error || '无法连接') + '（' + esc(st.site_url || '') + '）'
+      : '尚未绑定 OpenFlow 后台。在 OpenFlow 后台「鹿蕊知识协同」页生成 60 秒配对码或点 <code>litmus://connect</code> 深链即可绑定。';
+
+  let h = '<div id="of-root"><div class="row"><div class="grow"><span>' + statusLine + '</span></div><div class="oacts">';
+  if (connected && st.admin_url) h += '<button class="btn" id="of-open-admin">打开后台</button>';
+  if (linked) h += '<button class="btn" id="of-recheck">验活</button><button class="btn" id="of-unpair">解除绑定</button>';
+  h += '</div></div>';
+
+  if (!connected || ofState.connectUri){
+    h += '<div style="margin-top:12px"><label>粘贴配对深链（litmus://connect?site=…&amp;code=ofp_…）</label>' +
+      '<input type="text" id="of-dl" placeholder="litmus://connect?site=https://nownexts.com&code=ofp_..." value="' + esc(ofState.connectUri || '') + '">' +
+      '<details class="more"><summary>或手动输入站点地址与 60 秒配对码</summary>' +
+      '<input type="text" id="of-site" placeholder="OpenFlow 站点地址，如 https://nownexts.com" value="' + esc(st.site_url || 'https://nownexts.com') + '" style="margin-top:8px">' +
+      '<input type="text" id="of-code" placeholder="60 秒配对码（ofp_ 开头）" style="margin-top:8px">' +
+      '<input type="text" id="of-dev" placeholder="设备名（可选）" value="Litmus Desktop" style="margin-top:8px"></details>' +
+      '<div class="acts"><button class="btn pri" id="of-pair-go">绑定 OpenFlow</button><span id="of-pair-msg"></span></div></div>';
+  }
+
+  if (connected){
+    const tabs = [['library','三库批量管理'], ['publish','发文客户端'], ['sync','双向知识与画布']];
+    h += '<div class="orgbar" style="margin-top:14px">' +
+      tabs.map(([id, label]) => '<button class="chip' + (ofState.tab === id ? ' on' : '') + '" data-oftab="' + id + '"><span>' + label + '</span></button>').join('') +
+      '</div><div id="of-pane"></div>';
+  }
+  h += '</div>';
+  box.innerHTML = h;
+
+  if ($('of-open-admin')) $('of-open-admin').onclick = () => window.open(st.admin_url, '_blank', 'noopener');
+  if ($('of-recheck')) $('of-recheck').onclick = () => openOpenFlow(ofState.tab);
+  if ($('of-unpair')) $('of-unpair').onclick = async () => {
+    const b = $('of-unpair');
+    if (b.dataset.sure !== '1'){ b.dataset.sure = '1'; b.textContent = '再点确认解绑'; b.classList.add('danger'); return; }
+    await api('/connectors/openflow/disconnect', {method:'POST'}).catch(e => toast(esc(e.message), true));
+    ofState.lib = null; ofState.pullPreview = null; ofState.connectUri = '';
+    toast('已解除 OpenFlow 绑定');
+    openOpenFlow(ofState.tab);
+  };
+  if ($('of-pair-go')) $('of-pair-go').onclick = async () => {
+    const m = $('of-pair-msg'); m.className = ''; m.textContent = '正在配对…';
+    const dl = ($('of-dl') && $('of-dl').value.trim()) || '';
+    const payload = dl ? {deep_link:dl, device:($('of-dev') && $('of-dev').value.trim()) || 'Litmus Desktop'} : {
+      site:($('of-site') && $('of-site').value.trim()) || '',
+      code:($('of-code') && $('of-code').value.trim()) || '',
+      device:($('of-dev') && $('of-dev').value.trim()) || 'Litmus Desktop',
+    };
+    try {
+      await api('/connectors/openflow/pair', {method:'POST', json:payload});
+      ofState.connectUri = '';
+      toast('OpenFlow 配对成功');
+      openOpenFlow(ofState.tab === 'connect' ? 'library' : ofState.tab);
+    } catch(e){
+      m.className = 'bad'; m.textContent = e.message || String(e);
+    }
+  };
+  box.querySelectorAll('[data-oftab]').forEach(b => b.onclick = () => {
+    ofState.tab = b.dataset.oftab;
+    renderOpenFlow();
+  });
+  if (connected){
+    if (ofState.tab === 'library') renderOfLibrary();
+    else if (ofState.tab === 'publish') renderOfPublish();
+    else renderOfSync();
+  }
+}
+
+async function renderOfLibrary(reload){
+  const pane = $('of-pane'); if (!pane) return;
+  const f = ofState.libFilter;
+  if (reload || !ofState.lib){
+    pane.innerHTML = '<span class="thinking"><i></i><i></i><i></i> 正在加载 OpenFlow 文章库 / 知识库 / 页面库</span>';
+    const qs = new URLSearchParams();
+    if (f.library) qs.set('library', f.library);
+    if (f.status) qs.set('status', f.status);
+    if (f.project_id) qs.set('project_id', f.project_id);
+    if (f.q) qs.set('q', f.q);
+    qs.set('limit', '100');
+    try {
+      ofState.lib = await api('/connectors/openflow/library?' + qs.toString());
+    } catch(e){
+      pane.innerHTML = '<p class="bad">' + esc(e.message || String(e)) + '</p><div class="acts"><button class="btn" id="of-lib-retry">重试</button></div>';
+      if ($('of-lib-retry')) $('of-lib-retry').onclick = () => renderOfLibrary(true);
+      return;
+    }
+  }
+  const lib = ofState.lib || {counts:{articles:0,knowledge:0,pages:0,total:0}, items:[], matched_total:0, site_url:''};
+  const cts = lib.counts || {};
+  const items = lib.items || [];
+  const site = (lib.site_url || (ofState.status && ofState.status.site_url) || '').replace(/\/$/, '');
+  const docs = ofLocalMdDocs();
+
+  let h = '<div class="orgbar">' +
+    ['all','articles','knowledge','pages'].map(k => '<button class="chip' + (f.library === k ? ' on' : '') + '" data-oflib="' + k + '"><span>' + OF_LIB_NAME[k] + ' (' + (k === 'all' ? (cts.total || 0) : (cts[k] || 0)) + ')</span></button>').join('') +
+    '</div>' +
+    '<div class="orgbar">' +
+      '<select id="of-f-st" class="sel"><option value="">全部状态</option><option value="published"' + (f.status==='published'?' selected':'') + '>已发布</option><option value="draft"' + (f.status==='draft'?' selected':'') + '>草稿</option><option value="scheduled"' + (f.status==='scheduled'?' selected':'') + '>定时</option><option value="archived"' + (f.status==='archived'?' selected':'') + '>已归档</option><option value="active"' + (f.status==='active'?' selected':'') + '>生效中</option></select>' +
+      '<input type="text" id="of-f-proj" placeholder="项目 ID（可选）" value="' + esc(f.project_id || '') + '" style="max-width:160px">' +
+      '<input type="text" id="of-f-q" placeholder="搜索标题 / slug / 标签…" value="' + esc(f.q || '') + '" style="flex:1;min-width:160px">' +
+      '<button class="btn" id="of-lib-go">查询</button>' +
+    '</div>';
+
+  const selCount = ofState.libSel.size;
+  h += '<div class="orgbar">' +
+    '<span class="hint">匹配 ' + (lib.matched_total || items.length) + ' 条，已选 ' + selCount + ' 条</span>' +
+    '<button class="btn" id="of-sel-all">全选当前</button>' +
+    '<button class="btn" id="of-sel-none">清空</button>' +
+    '<button class="btn pri" id="of-b-pub"' + (selCount ? '' : ' disabled') + '>批量发布</button>' +
+    '<button class="btn" id="of-b-draft"' + (selCount ? '' : ' disabled') + '>转草稿</button>' +
+    '<button class="btn" id="of-b-tag"' + (selCount ? '' : ' disabled') + '>改分类/加标签</button>' +
+    '<button class="btn danger" id="of-b-arch"' + (selCount ? '' : ' disabled') + '>安全归档</button>' +
+    '</div>';
+
+  if (!items.length){
+    h += '<p class="hint">没有符合条件的条目。</p>';
+  } else {
+    h += items.map(it => {
+      const key = it.library + ':' + (it.id || it.slug);
+      const checked = ofState.libSel.has(key);
+      const href = it.url ? (/^https?:/.test(it.url) ? it.url : (site + it.url)) : '';
+      return '<label class="row chk"><input type="checkbox" data-ofsel="' + esc(key) + '"' + (checked ? ' checked' : '') + '>' +
+        '<div class="grow"><span>' + esc(it.title || it.slug || it.id) + ' <em class="kind">' + esc(OF_LIB_NAME[it.library] || it.library) + '</em> <em class="kind">' + esc(it.status || '') + '</em>' + (it.project_id ? ' <em class="kind">' + esc(it.project_id) + '</em>' : '') + '</span>' +
+        '<small>' + esc(it.slug || it.id) + (it.tags && it.tags.length ? ' · ' + esc(it.tags.join(', ')) : '') + (it.updated_at ? ' · ' + esc(it.updated_at) : '') + '</small></div>' +
+        '<div class="oacts">' + (href ? '<button type="button" class="btn" data-ofopen="' + esc(href) + '">打开</button>' : '') + '</div></label>';
+    }).join('');
+  }
+
+  h += '<details class="more"><summary>批量从本地库写入 OpenFlow（多选本地笔记 → 文章库 / 知识库）</summary>' +
+    '<div class="orgbar" style="margin-top:8px">' +
+      '<select id="of-bl-op" class="sel"><option value="upsert_article">批量发到文章库（upsert_article）</option><option value="upsert_knowledge">批量写入知识库/项目文档（upsert_knowledge）</option></select>' +
+      '<select id="of-bl-st" class="sel"><option value="draft">存草稿</option><option value="published">直接发布</option></select>' +
+      '<input type="text" id="of-bl-proj" placeholder="项目 ID（可选）" style="max-width:160px">' +
+      '<input type="text" id="of-bl-tags" placeholder="附加标签（逗号分隔）" style="max-width:180px">' +
+    '</div>' +
+    '<div style="max-height:180px;overflow:auto">' +
+    docs.slice(0, 60).map(n => '<label class="row chk"><input type="checkbox" data-ofloc="' + esc(n.p) + '"><div class="grow"><span>' + esc(n.full || n.t) + '</span><small>' + esc(n.p) + '</small></div></label>').join('') +
+    '</div><div class="acts"><button class="btn pri" id="of-bl-run">执行本地批量写入</button><span id="of-bl-msg"></span></div></details>';
+
+  pane.innerHTML = h;
+
+  pane.querySelectorAll('[data-oflib]').forEach(b => b.onclick = () => { f.library = b.dataset.oflib; ofState.libSel.clear(); renderOfLibrary(true); });
+  const doQuery = () => { f.status = $('of-f-st').value; f.project_id = $('of-f-proj').value.trim(); f.q = $('of-f-q').value.trim(); ofState.libSel.clear(); renderOfLibrary(true); };
+  $('of-lib-go').onclick = doQuery;
+  $('of-f-q').onkeydown = e => { if (e.key === 'Enter') doQuery(); };
+  pane.querySelectorAll('[data-ofsel]').forEach(c => c.onchange = () => { if (c.checked) ofState.libSel.add(c.dataset.ofsel); else ofState.libSel.delete(c.dataset.ofsel); renderOfLibrary(false); });
+  pane.querySelectorAll('[data-ofopen]').forEach(b => b.onclick = e => { e.preventDefault(); e.stopPropagation(); window.open(b.dataset.ofopen, '_blank', 'noopener'); });
+  $('of-sel-all').onclick = () => { items.forEach(it => ofState.libSel.add(it.library + ':' + (it.id || it.slug))); renderOfLibrary(false); };
+  $('of-sel-none').onclick = () => { ofState.libSel.clear(); renderOfLibrary(false); };
+
+  const selectedItems = () => items.filter(it => ofState.libSel.has(it.library + ':' + (it.id || it.slug)));
+  const runBatch = async (ops, label) => {
+    try {
+      const r = await api('/connectors/openflow/library/batch', {method:'POST', json:{operations:ops}});
+      toast(label + '：成功 ' + (r.succeeded || 0) + ' / ' + (r.total || ops.length) + (r.failed ? ('，失败 ' + r.failed) : ''), !!r.failed);
+      ofState.libSel.clear();
+      renderOfLibrary(true);
+    } catch(e){ toast(esc(e.message || String(e)), true); }
+  };
+  $('of-b-pub').onclick = () => {
+    const artIds = selectedItems().filter(it => it.library === 'articles').map(it => it.id || it.slug);
+    const pageOps = selectedItems().filter(it => it.library === 'pages').map(it => ({op:'upsert_page', slug:it.slug || it.id, title:it.title || it.slug, status:'published'}));
+    const ops = [...(artIds.length ? [{op:'batch_status', ids:artIds, status:'published'}] : []), ...pageOps];
+    if (!ops.length){ toast('请至少选一篇可发布的文章或页面', true); return; }
+    runBatch(ops, '批量发布');
+  };
+  $('of-b-draft').onclick = () => {
+    const artIds = selectedItems().filter(it => it.library === 'articles').map(it => it.id || it.slug);
+    const pageOps = selectedItems().filter(it => it.library === 'pages').map(it => ({op:'upsert_page', slug:it.slug || it.id, title:it.title || it.slug, status:'draft'}));
+    const ops = [...(artIds.length ? [{op:'batch_status', ids:artIds, status:'draft'}] : []), ...pageOps];
+    if (!ops.length){ toast('请至少选一篇文章或页面', true); return; }
+    runBatch(ops, '转草稿');
+  };
+  $('of-b-tag').onclick = () => {
+    const artIds = selectedItems().filter(it => it.library === 'articles').map(it => it.id || it.slug);
+    if (!artIds.length){ toast('批量改分类/加标签目前适用于文章库条目', true); return; }
+    const cat = prompt('新分类（留空不改）：', '');
+    if (cat === null) return;
+    const tagsRaw = prompt('要追加的标签（逗号分隔，留空不加）：', '');
+    if (tagsRaw === null) return;
+    const op = {op:'batch_status', ids:artIds};
+    if (cat.trim()) op.category = cat.trim();
+    const addTags = tagsRaw.split(/[,，]/).map(s => s.trim()).filter(Boolean);
+    if (addTags.length) op.add_tags = addTags;
+    if (!op.category && !op.add_tags){ toast('未填写分类或标签'); return; }
+    runBatch([op], '批量改分类/标签');
+  };
+  $('of-b-arch').onclick = () => {
+    const ops = selectedItems().filter(it => it.library === 'articles' || it.library === 'pages').map(it => ({op:'archive_item', library:it.library, id:it.id || it.slug}));
+    if (!ops.length){ toast('安全归档适用于文章库或页面库条目', true); return; }
+    runBatch(ops, '安全归档');
+  };
+  $('of-bl-run').onclick = async () => {
+    const picked = [...pane.querySelectorAll('[data-ofloc]:checked')].map(c => c.dataset.ofloc);
+    if (!picked.length){ toast('先勾选要推送的本地笔记', true); return; }
+    const kind = $('of-bl-op').value;
+    const status = $('of-bl-st').value;
+    const proj = $('of-bl-proj').value.trim();
+    const tags = $('of-bl-tags').value.split(/[,，]/).map(s => s.trim()).filter(Boolean);
+    const ops = picked.slice(0, 100).map(p => {
+      const o = {op:kind, path:p};
+      if (kind === 'upsert_article') o.status = status;
+      if (proj) o.project_id = proj;
+      if (tags.length) o.tags = tags;
+      return o;
+    });
+    const m = $('of-bl-msg'); m.className = ''; m.textContent = '正在批量写入…';
+    try {
+      const r = await api('/connectors/openflow/library/batch', {method:'POST', json:{operations:ops}});
+      m.className = r.failed ? 'bad' : 'ok';
+      m.textContent = '完成：成功 ' + (r.succeeded || 0) + ' / ' + (r.total || ops.length) + (r.failed ? ('，失败 ' + r.failed) : '');
+      renderOfLibrary(true);
+    } catch(e){ m.className = 'bad'; m.textContent = e.message || String(e); }
+  };
+}
+
+function renderOfPublish(){
+  const pane = $('of-pane'); if (!pane) return;
+  const docs = ofLocalMdDocs();
+  if (!ofState.docPath && docs.length) ofState.docPath = docs[0].p;
+  const curDoc = docs.find(d => d.p === ofState.docPath) || docs[0];
+  pane.innerHTML =
+    '<label>选择本地笔记</label>' +
+    '<select id="of-p-doc" class="sel">' + docs.map(d => '<option value="' + esc(d.p) + '"' + (curDoc && d.p === curDoc.p ? ' selected' : '') + '>' + esc((d.full || d.t) + ' — ' + d.p) + '</option>').join('') + '</select>' +
+    '<div class="orgbar" style="margin-top:8px">' +
+      '<input type="text" id="of-p-title" placeholder="文章标题（留空沿用笔记标题）" value="' + esc(curDoc ? (curDoc.full || curDoc.t) : '') + '" style="flex:2">' +
+      '<input type="text" id="of-p-slug" placeholder="自定义 slug（可选）" style="flex:1">' +
+    '</div>' +
+    '<div class="orgbar">' +
+      '<select id="of-p-status" class="sel"><option value="published">直接发布（无 content.publish 自动降级草稿）</option><option value="draft">存为草稿</option><option value="scheduled">定时发布</option><option value="archived">归档</option></select>' +
+      '<input type="text" id="of-p-cat" placeholder="分类（默认 general）" value="insight" style="max-width:160px">' +
+      '<input type="text" id="of-p-proj" placeholder="项目 ID（可选）" style="max-width:160px">' +
+    '</div>' +
+    '<div class="orgbar">' +
+      '<input type="text" id="of-p-tags" placeholder="标签（逗号分隔；留空沿用笔记标签）" style="flex:1">' +
+      '<select id="of-p-fmt" class="sel" style="max-width:160px"><option value="md">Markdown 正文</option><option value="html">转为 HTML 正文</option></select>' +
+    '</div>' +
+    '<details class="more"><summary>SEO 与高级字段（可选）</summary>' +
+      '<input type="text" id="of-p-seot" placeholder="SEO Title" style="margin-top:8px">' +
+      '<input type="text" id="of-p-seod" placeholder="SEO Description" style="margin-top:8px">' +
+      '<input type="text" id="of-p-cover" placeholder="封面图 URL" style="margin-top:8px">' +
+    '</details>' +
+    '<div class="acts"><button class="btn pri" id="of-p-go">一键发布到 OpenFlow</button><span id="of-p-msg"></span></div>';
+
+  $('of-p-doc').onchange = () => {
+    ofState.docPath = $('of-p-doc').value;
+    const d = docs.find(x => x.p === ofState.docPath);
+    if (d) $('of-p-title').value = d.full || d.t;
+  };
+  $('of-p-go').onclick = async () => {
+    const path = $('of-p-doc').value;
+    if (!path){ toast('库里还没有可发布的 Markdown 笔记', true); return; }
+    const b = $('of-p-go'), m = $('of-p-msg');
+    b.disabled = true; m.className = ''; m.textContent = '正在发布…';
+    const body = {
+      path,
+      status:$('of-p-status').value,
+      format:$('of-p-fmt').value,
+    };
+    const title = $('of-p-title').value.trim(); if (title) body.title = title;
+    const slug = $('of-p-slug').value.trim(); if (slug) body.slug = slug;
+    const cat = $('of-p-cat').value.trim(); if (cat) body.category = cat;
+    const proj = $('of-p-proj').value.trim(); if (proj) body.project_id = proj;
+    const tags = $('of-p-tags').value.split(/[,，]/).map(s => s.trim()).filter(Boolean); if (tags.length) body.tags = tags;
+    const seot = $('of-p-seot').value.trim(); if (seot) body.seo_title = seot;
+    const seod = $('of-p-seod').value.trim(); if (seod) body.seo_desc = seod;
+    const cover = $('of-p-cover').value.trim(); if (cover) body.cover = cover;
+    try {
+      const r = await api('/connectors/openflow/articles/publish', {method:'POST', json:body});
+      b.disabled = false;
+      m.className = 'ok';
+      m.textContent = (r.is_update ? '已更新：' : '已发文：') + (r.slug || r.id) + '（' + r.status + (r.downgraded_to_draft ? ' · 缺少 content.publish 已安全降级为草稿' : '') + '）';
+      ofState.lib = null;
+      toastAct('已发布到 OpenFlow（' + esc(r.status) + '）', r.full_url ? '打开文章' : '好', () => { if (r.full_url) window.open(r.full_url, '_blank', 'noopener'); });
+    } catch(e){
+      b.disabled = false; m.className = 'bad'; m.textContent = e.message || String(e);
+    }
+  };
+}
+
+function renderOfSync(){
+  const pane = $('of-pane'); if (!pane) return;
+  const docs = ofLocalMdDocs();
+  if (!ofState.docPath && docs.length) ofState.docPath = docs[0].p;
+  const curDoc = docs.find(d => d.p === ofState.docPath) || docs[0];
+  const prev = ofState.pullPreview;
+  let prevHtml = '';
+  if (prev){
+    const byKind = {};
+    (prev.items || []).forEach(it => { byKind[it.kind] = (byKind[it.kind] || 0) + 1; });
+    const summary = Object.entries(byKind).map(([k, v]) => (OF_KIND_NAME[k] || k) + ' ' + v).join(' · ');
+    prevHtml = '<p class="hint">预览包：共 <b>' + (prev.count || 0) + '</b> 条（' + esc(summary || '空') + '），项目 ' + ((prev.projects || []).length) + ' 个，ETag ' + esc(prev.etag || '-') + '</p>';
+  }
+
+  pane.innerHTML =
+    '<label>一、从 OpenFlow 拉取到本地库（Notes/OpenFlow/）</label>' +
+    '<div class="orgbar">' +
+      '<input type="text" id="of-pull-proj" placeholder="只拉指定项目 ID（留空拉全部）" style="max-width:240px">' +
+      '<label class="row chk" style="border:0;padding:0"><input type="checkbox" id="of-pull-inc"><span>仅增量（上次拉取后）</span></label>' +
+      '<label class="row chk" style="border:0;padding:0"><input type="checkbox" id="of-pull-clips" checked><span>含零真剪藏</span></label>' +
+      '<button class="btn" id="of-pull-prev">预览拉取包</button>' +
+      '<button class="btn pri" id="of-pull-run">拉取进本地库</button>' +
+    '</div>' + prevHtml + '<div id="of-pull-msg" class="hint"></div>' +
+    '<hr style="border:0;border-top:1px dashed var(--rule);margin:16px 0">' +
+    '<label>二、推送本地笔记 / 发射到 OpenFlow 多画布与邮件管道</label>' +
+    '<select id="of-s-doc" class="sel">' + docs.map(d => '<option value="' + esc(d.p) + '"' + (curDoc && d.p === curDoc.p ? ' selected' : '') + '>' + esc((d.full || d.t) + ' — ' + d.p) + '</option>').join('') + '</select>' +
+    '<div class="orgbar" style="margin-top:8px">' +
+      '<select id="of-s-intent" class="sel">' + OF_INTENT_OPTS.map(([v, l]) => '<option value="' + v + '">' + esc(l) + '</option>').join('') + '</select>' +
+      '<input type="text" id="of-s-proj" placeholder="项目 ID（同步落盘项目 docs/*.md）" style="max-width:240px">' +
+    '</div>' +
+    '<div id="of-s-extra" class="orgbar"></div>' +
+    '<div class="orgbar">' +
+      '<label class="row chk" style="border:0;padding:0"><input type="checkbox" id="of-s-draft"><span>同时建文章草稿</span></label>' +
+      '<label class="row chk" style="border:0;padding:0"><input type="checkbox" id="of-s-mflow"><span>同时入 MFlow 看板</span></label>' +
+      '<label class="row chk" style="border:0;padding:0"><input type="checkbox" id="of-s-mail"><span>经邮件管道流转给 LinkTo</span></label>' +
+      '<input type="text" id="of-s-to" placeholder="收件人邮箱（可选，默认 linkto@pipe.local）" style="flex:1;min-width:180px">' +
+    '</div>' +
+    '<div class="acts"><button class="btn pri" id="of-s-go">推送 / 发射到 OpenFlow</button><span id="of-s-msg"></span></div>' +
+    '<div id="of-s-res"></div>';
+
+  const renderExtra = () => {
+    const it = $('of-s-intent').value, ex = $('of-s-extra');
+    if (it === 'offer_draft') ex.innerHTML = '<input type="text" id="of-ex-cat" placeholder="Offer 分类（如 bundle/course/digital）" value="bundle"><input type="text" id="of-ex-price" placeholder="价格（如 299）">';
+    else if (it === 'websflow_canvas') ex.innerHTML = '<input type="text" id="of-ex-pslug" placeholder="页面 slug（可选）"><input type="text" id="of-ex-tpl" placeholder="模板 ID（默认 saas-growth）" value="saas-growth"><input type="text" id="of-ex-offer" placeholder="绑定 Offer slug（可选）">';
+    else if (it === 'prodeck_doc') ex.innerHTML = '<input type="text" id="of-ex-pdslug" placeholder="ProDeck 项目 slug（可选）">';
+    else if (it === 'campaign_canvas') ex.innerHTML = '<input type="text" id="of-ex-rev" placeholder="目标营收（如 20000）">';
+    else if (it === 'mflow_canvas') ex.innerHTML = '<input type="text" id="of-ex-topics" placeholder="拆分选题标题（多个用分号 ; 分隔；留空用本篇标题）" style="flex:1">';
+    else ex.innerHTML = '';
+  };
+  $('of-s-intent').onchange = renderExtra; renderExtra();
+
+  $('of-pull-prev').onclick = async () => {
+    const m = $('of-pull-msg'); m.className = 'hint'; m.textContent = '正在获取预览…';
+    const qs = new URLSearchParams({clips:$('of-pull-clips').checked ? '1' : '0'});
+    const proj = $('of-pull-proj').value.trim(); if (proj) qs.set('project_id', proj);
+    try {
+      ofState.pullPreview = await api('/connectors/openflow/pull?' + qs.toString());
+      renderOfSync();
+    } catch(e){ m.className = 'bad'; m.textContent = e.message || String(e); }
+  };
+  $('of-pull-run').onclick = async () => {
+    const b = $('of-pull-run'), m = $('of-pull-msg');
+    b.disabled = true; m.className = 'hint'; m.textContent = '正在拉取并写入本地库…';
+    try {
+      const r = await api('/connectors/openflow/pull', {method:'POST', json:{
+        project_id:$('of-pull-proj').value.trim(),
+        use_last_since:$('of-pull-inc').checked,
+        clips:$('of-pull-clips').checked,
+        import:true,
+      }});
+      b.disabled = false;
+      m.className = r.ok ? 'ok' : 'bad';
+      m.textContent = '拉取完成：写入/更新 ' + (r.written || 0) + ' 篇，未变化跳过 ' + (r.skipped || 0) + ' 篇（共 ' + (r.total || 0) + ' 条）';
+      if (r.written) await refreshNow();
+    } catch(e){ b.disabled = false; m.className = 'bad'; m.textContent = e.message || String(e); }
+  };
+  $('of-s-go').onclick = async () => {
+    const path = $('of-s-doc').value;
+    if (!path){ toast('库里还没有 Markdown 笔记', true); return; }
+    ofState.docPath = path;
+    const intent = $('of-s-intent').value;
+    const body = {
+      path,
+      intent,
+      project_id:$('of-s-proj').value.trim(),
+      create_draft:$('of-s-draft').checked,
+      enqueue_mflow:$('of-s-mflow').checked,
+      relay_via_email:$('of-s-mail').checked,
+    };
+    const to = $('of-s-to').value.trim(); if (to) body.to_email = to;
+    if (intent === 'offer_draft'){
+      if ($('of-ex-cat').value.trim()) body.category = $('of-ex-cat').value.trim();
+      const pr = parseFloat($('of-ex-price').value); if (!isNaN(pr)) body.price = pr;
+    } else if (intent === 'websflow_canvas'){
+      if ($('of-ex-pslug').value.trim()) body.page_slug = $('of-ex-pslug').value.trim();
+      if ($('of-ex-tpl').value.trim()) body.template_id = $('of-ex-tpl').value.trim();
+      if ($('of-ex-offer').value.trim()) body.offer_slug = $('of-ex-offer').value.trim();
+    } else if (intent === 'prodeck_doc'){
+      if ($('of-ex-pdslug').value.trim()) body.prodeck_slug = $('of-ex-pdslug').value.trim();
+    } else if (intent === 'campaign_canvas'){
+      const rv = parseFloat($('of-ex-rev').value); if (!isNaN(rv)) body.target_revenue = rv;
+    } else if (intent === 'mflow_canvas'){
+      const tps = $('of-ex-topics').value.split(/[;；]/).map(s => s.trim()).filter(Boolean);
+      if (tps.length) body.topics = tps.map(title => ({title}));
+    }
+    const b = $('of-s-go'), m = $('of-s-msg'), resBox = $('of-s-res');
+    b.disabled = true; m.className = ''; m.textContent = '正在推送…';
+    try {
+      const r = await api('/connectors/openflow/push', {method:'POST', json:body});
+      b.disabled = false; m.className = 'ok'; m.textContent = '推送成功';
+      const tags = [
+        r.kb_id && ('知识库 ' + r.kb_id),
+        r.project_doc_file && ('项目文档 ' + r.project_doc_file),
+        r.article_id && ('文章草稿 ' + r.article_id),
+        r.mflow_task_id && ('MFlow ' + r.mflow_task_id),
+        r.offer_id && ('Offer ' + r.offer_id),
+        r.websflow_slug && ('WebsFlow ' + r.websflow_slug),
+        r.prodeck_slug && ('ProDeck ' + r.prodeck_slug),
+        r.campaign_id && ('Campaign ' + r.campaign_id),
+        r.canvas_id && ('Canvas ' + r.canvas_id),
+        r.email_pipe_token && ('邮件管道 ' + r.email_pipe_token),
+      ].filter(Boolean);
+      const dl = r.litmus_deep_link || ('litmus://note/' + encodeURIComponent(r.note_id || ''));
+      resBox.innerHTML = '<div class="row"><div class="grow"><span>' + esc(tags.join(' · ') || '已同步') + '</span><small>反跳深链：<code>' + esc(dl) + '</code></small></div><div class="oacts"><button class="btn" id="of-copy-dl">复制深链</button></div></div>';
+      if ($('of-copy-dl')) $('of-copy-dl').onclick = () => { navigator.clipboard && navigator.clipboard.writeText(dl); toast('已复制 ' + esc(dl)); };
+    } catch(e){ b.disabled = false; m.className = 'bad'; m.textContent = e.message || String(e); }
+  };
+}
+
+async function openOpenFlowNoteDeepLink(noteId, explicitPath){
+  if (!noteId && !explicitPath) return;
+  try {
+    const qs = new URLSearchParams();
+    if (noteId) qs.set('id', noteId);
+    if (explicitPath) qs.set('path', explicitPath);
+    const r = await api('/connectors/openflow/note?' + qs.toString());
+    if (r.found && r.path){
+      let n = byPath.get(r.path);
+      if (!n){ await refreshNow(); n = byPath.get(r.path); }
+      if (n){ openDoc(n); flash(n); toast('已通过深链打开：<b>' + esc(r.title || n.full) + '</b>'); return; }
+    }
+    toast('未在当前库中找到笔记 <b>' + esc(noteId || explicitPath) + '</b>（可能还未拉取或位于其他库）', true);
+  } catch(e){
+    toast('深链定位失败：' + esc(e.message || String(e)), true);
+  }
+}
+
+async function handleLitmusDeepLink(uri){
+  if (!uri || typeof uri !== 'string') return;
+  try {
+    const r = await api('/connectors/openflow/deep-link', {method:'POST', json:{uri}});
+    if (r.action === 'note'){
+      if (r.found && r.path){
+        let n = byPath.get(r.path);
+        if (!n){ await refreshNow(); n = byPath.get(r.path); }
+        if (n){ openDoc(n); flash(n); toast('已通过深链打开：<b>' + esc(r.title || n.full) + '</b>'); return; }
+      }
+      toast('未在当前库中找到笔记 <b>' + esc(r.note_id || '') + '</b>', true);
+    } else if (r.action === 'connect'){
+      openOpenFlow('connect', null, uri);
+    } else if (r.action === 'quick' || r.action === 'compose'){
+      q.value = '+ ' + (r.text || ''); onInput(); q.focus();
+    }
+  } catch(e){
+    toast('无法处理深链：' + esc(e.message || String(e)), true);
+  }
+}
+window.__litmusDeepLink = handleLitmusDeepLink;
+
 /* ═══════════ 发回去：把库里的一篇发到对接的服务（都先进草稿或新建，确认才发） ═══════════ */
 const SEND_NOTE = {github:'提交到仓库（同一篇再发会更新同一个文件）', notion:'在指定页面下新建一个子页面', sanity:'写成草稿（drafts.），不会直接上线；再发会替换同一份草稿', openflow:'新建一篇草稿文章；勾上「直接发布」才会上线', mflow:'进 MFlow 的选题队列（服务器要开机器写入）', websflow:'按这篇的内容让 WebsFlow 做一个新页面；不勾「直接发布」就只是草稿', inflow:'写进 inFlow 工作区记忆（问答时会被引用）；再发同一篇会更新那一条'};
 async function sendOut(n){
@@ -6253,6 +6746,27 @@ loadField().then(() => {
   }
   /* 深链：/?doc=Notes/… （浏览器扩展、托盘、旧书签）直接打开那篇 */
   const deep = params.get('doc'); if (deep && byPath.get(deep)) setTimeout(() => openDoc(byPath.get(deep)), 400);
+  /* OpenFlow 笔记反跳深链：/?note=<note_id>（来自 litmus://note/<id>） */
+  const deepNote = params.get('note');
+  if (deepNote){
+    params.delete('note');
+    const restN = params.toString();
+    history.replaceState(null, '', location.pathname + (restN ? '?' + restN : '') + location.hash);
+    setTimeout(() => openOpenFlowNoteDeepLink(deepNote, deep || ''), 420);
+  }
+  /* OpenFlow 配对深链：/?openflow_connect=<encoded_uri>（来自 litmus://connect?...） */
+  const ofConn = params.get('openflow_connect');
+  if (ofConn){
+    params.delete('openflow_connect');
+    const restC = params.toString();
+    history.replaceState(null, '', location.pathname + (restC ? '?' + restC : '') + location.hash);
+    setTimeout(() => openOpenFlow('connect', null, ofConn), 420);
+  }
+  if (window.__PENDING_DEEP_LINK__){
+    const pendingDl = window.__PENDING_DEEP_LINK__;
+    window.__PENDING_DEEP_LINK__ = null;
+    setTimeout(() => handleLitmusDeepLink(pendingDl), 420);
+  }
   /* 快速进入三件套（0.34.0）：litmus:// 落到这里；顶部下拉 / 三次敲击直接弹快速记一条 */
   const QUICK_OPEN = () => { q.value = '+ '; onInput(); q.focus(); toast('快速记：写一句，回车进库'); };
   if (MOBILE){
@@ -6290,7 +6804,7 @@ loadField().then(() => {
   if (document.fonts && document.fonts.ready) document.fonts.ready.then(() => { measure(); nodes.forEach(n => { n.sx = n.sx0 * SX; n.sy = n.sy0 * SY; }); relax(); regionSem(); timeLayout(); setLayout(layout); });
 }).catch(() => {});
 loadPlugins(); presence(); loadDisk(); loadPriv(); startWatchPoll();
-window.__field = {openImport, wizardPlan, wizardUpload, openComments, openFolders, openThemes, applyPreset, openConflow, conflowDigest, openProcessing, duplicateDoc, downloadRaw, anchorOf, get cmts(){ return cmts; }, openSources, saveLearning, startDigest, openDigest, pollJobs, initOnboarding, get onb(){ return onb; }, openExt, mergeForm, markStale, refreshStale, archiveDoc, lineDiff, applyUndo, get org(){ return orgState; }, openSecrets, openVaults, logout, openMemory, remember, startLearn, endLearn, openReview, openCalendar, localizeUrl, sectionsOf, addTags, setH1, get learn(){ return learnRun; }, openRegions, openViews, saveView, goView, openOrganize, undoOrganize, shareDoc, makeShare, openShares, openUpdate, ssePost, get views(){ return views; }, runAgent, endAgent, get agent(){ return agentRun; }, showTag, tidyDoc, setSplit, setStyle, publishDoc, openPublish, openPlugins, openDesign, openConnections, openGit, openBackup, makeView, openTags, get nodes(){ return nodes; }, get links(){ return links; }, react, ask, capture, openDoc, setLayout, fit, cam, importFiles, newDoc, openTrash, openRecent, openWatch, openSettings};
+window.__field = {openImport, wizardPlan, wizardUpload, openComments, openFolders, openThemes, applyPreset, openConflow, conflowDigest, openProcessing, duplicateDoc, downloadRaw, anchorOf, get cmts(){ return cmts; }, openSources, openOpenFlow, handleLitmusDeepLink, saveLearning, startDigest, openDigest, pollJobs, initOnboarding, get onb(){ return onb; }, openExt, mergeForm, markStale, refreshStale, archiveDoc, lineDiff, applyUndo, get org(){ return orgState; }, openSecrets, openVaults, logout, openMemory, remember, startLearn, endLearn, openReview, openCalendar, localizeUrl, sectionsOf, addTags, setH1, get learn(){ return learnRun; }, openRegions, openViews, saveView, goView, openOrganize, undoOrganize, shareDoc, makeShare, openShares, openUpdate, ssePost, get views(){ return views; }, runAgent, endAgent, get agent(){ return agentRun; }, showTag, tidyDoc, setSplit, setStyle, publishDoc, openPublish, openPlugins, openDesign, openConnections, openGit, openBackup, makeView, openTags, get nodes(){ return nodes; }, get links(){ return links; }, react, ask, capture, openDoc, setLayout, fit, cam, importFiles, newDoc, openTrash, openRecent, openWatch, openSettings};
 })();
 </script>
 </body>

@@ -4,6 +4,12 @@ Litmus 的用户可见变化，新版本在上。正式版本只发 `X.Y.0`（�
 
 ## Unreleased
 
+### OpenFlow 协同工作台：三库批量发文、双向知识/画布推拉与 `litmus://note/` 深链
+
+- **三库批量发文管理**（`/openflow` →「三库批量管理」「发文客户端」）：对接 OpenFlow `library/list`、`articles/publish`、`library/batch`，支持在 Litmus 内统一检索文章库 / 知识库 / 页面库、多选批量发布/转草稿/改分类加标签/安全归档，以及单篇或批量将本地笔记一键发文或写入项目知识库（无 `content.publish` 权限时自动安全降级为草稿）。
+- **双向知识与多画布推拉**（`/openflow` →「双向知识与画布」）：对接 `knowledge/pull` 与 `knowledge/push`，支持将 OpenFlow 多项目文档、ProDeck 动态项目、三类云端画布快照、经营周报、已验证打法与零真剪藏按分类幂等拉取到 `Notes/OpenFlow/`；本地笔记可按意图发射到知识库、Offer 草案、WebsFlow 页面画布、MFlow 看板画布、ProDeck 项目文档与 Campaign 增长画布，并支持经邮件管道流转给 LinkTo。
+- **`litmus://note/` 反跳深链**：补齐 macOS（`Info.plist` + `RunEvent::Opened`）、Android（`AndroidManifest.xml`）与前端（`/?note=…`、`/?openflow_connect=…`、`window.__litmusDeepLink`）全链路深链处理；点击 OpenFlow 生成的 `litmus://note/<note_id>` 可按本地映射表、frontmatter 或标题哈希直达对应笔记。
+
 ### 跨设备同步：自动、带删除和改名、能合并
 
 - **自动同步**：桌面 / 手机端登录服务器后，启动时、每分钟、保存 / 删除 / 改名后 3 秒、窗口回到前台时各同步一轮，不用再手点。`LITMUS_SYNC_INTERVAL` 可改间隔（秒，`0` 关掉自动）。

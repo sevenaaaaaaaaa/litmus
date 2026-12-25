@@ -13,13 +13,14 @@ use super::sources::{put_text_pub as put_text, secret_pub as secret, Item, Sourc
 use super::{audit_log, check_token, err, AppState};
 use axum::{
     body::Bytes,
-    extract::State,
+    extract::{Query, State},
     http::{HeaderMap, StatusCode},
     response::IntoResponse,
     Json,
 };
 use base64::Engine;
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
@@ -1562,34 +1563,102 @@ fn percent_decode(input: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-/// 解析 `litmus://connect?site=<url>&code=<ofp_...>` 深链
-pub fn parse_openflow_deep_link(uri: &str) -> Result<(String, String), String> {
-    let trimmed = uri.trim();
-    let lower = trimmed.to_ascii_lowercase();
-    if !lower.starts_with("litmus://connect") {
-        return Err("深链协议必须是 litmus://connect".into());
-    }
-    let query = trimmed.split_once('?').map(|(_, q)| q).unwrap_or("");
-    let mut site = String::new();
-    let mut code = String::new();
-    for pair in query.split('&') {
-        if let Some((k, v)) = pair.split_once('=') {
-            match k.trim() {
-                "site" => site = percent_decode(v.trim()),
-                "code" => code = percent_decode(v.trim()),
-                _ => {}
-            }
+/// 解析后的 `litmus://` 深链类型
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LitmusDeepLink {
+    Connect { site: String, code: String },
+    Note { note_id: String, path: Option<String> },
+    Quick,
+    Compose { text: String },
+}
+
+fn percent_encode_query(input: &str) -> String {
+    let mut out = String::with_capacity(input.len() * 3 / 2);
+    for &b in input.as_bytes() {
+        let safe = b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~');
+        if safe {
+            out.push(b as char);
+        } else {
+            out.push('%');
+            out.push_str(&format!("{b:02X}"));
         }
     }
-    let site = site.trim().trim_end_matches('/').to_string();
-    let code = code.trim().to_string();
-    if !(site.starts_with("http://") || site.starts_with("https://")) {
-        return Err("缺少有效的 OpenFlow 站点地址（http:// 或 https://）".into());
+    out
+}
+
+fn parse_query_pairs(query: &str) -> Vec<(String, String)> {
+    query
+        .split('&')
+        .filter_map(|pair| {
+            let (k, v) = pair.split_once('=')?;
+            let key = k.trim().to_string();
+            if key.is_empty() {
+                None
+            } else {
+                Some((key, percent_decode(v.trim())))
+            }
+        })
+        .collect()
+}
+
+/// 通用解析 `litmus://` 深链：
+/// - `litmus://connect?site=<url>&code=<ofp_...>`
+/// - `litmus://note/<note_id>` 或 `litmus://note?id=<note_id>&path=<rel>`
+/// - `litmus://quick`
+/// - `litmus://compose?text=<text>`
+pub fn parse_litmus_deep_link(uri: &str) -> Result<LitmusDeepLink, String> {
+    let trimmed = uri.trim();
+    let Some(rest) = trimmed
+        .strip_prefix("litmus://")
+        .or_else(|| {
+            let lower = trimmed.to_ascii_lowercase();
+            lower.starts_with("litmus://").then(|| &trimmed["litmus://".len()..])
+        })
+    else {
+        return Err("深链协议必须是 litmus://".into());
+    };
+    let (head, query) = rest.split_once('?').unwrap_or((rest, ""));
+    let head = head.split('#').next().unwrap_or(head);
+    let query = query.split('#').next().unwrap_or(query);
+    let (host, tail) = head.split_once('/').unwrap_or((head, ""));
+    let host_l = host.trim().to_ascii_lowercase();
+    let pairs = parse_query_pairs(query);
+    let qget = |k: &str| pairs.iter().find(|(pk, _)| pk == k).map(|(_, v)| v.clone());
+
+    match host_l.as_str() {
+        "connect" => {
+            let site = qget("site").unwrap_or_default().trim().trim_end_matches('/').to_string();
+            let code = qget("code").unwrap_or_default().trim().to_string();
+            if !(site.starts_with("http://") || site.starts_with("https://")) {
+                return Err("缺少有效的 OpenFlow 站点地址（http:// 或 https://）".into());
+            }
+            if !code.starts_with("ofp_") || code.len() < 8 {
+                return Err("缺少有效的 60 秒配对码（应以 ofp_ 开头）".into());
+            }
+            Ok(LitmusDeepLink::Connect { site, code })
+        }
+        "note" => {
+            let path_seg = percent_decode(tail.trim().trim_matches('/'));
+            let q_id = qget("id").or_else(|| qget("note_id")).unwrap_or_default();
+            let note_id = if !path_seg.is_empty() { path_seg } else { q_id }.trim().to_string();
+            let path = qget("path").map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+            if note_id.is_empty() && path.is_none() {
+                return Err("缺少笔记标识（litmus://note/<note_id>）".into());
+            }
+            Ok(LitmusDeepLink::Note { note_id, path })
+        }
+        "quick" => Ok(LitmusDeepLink::Quick),
+        "compose" => Ok(LitmusDeepLink::Compose { text: qget("text").unwrap_or_default() }),
+        other => Err(format!("不支持的 litmus:// 深链动作：{other}")),
     }
-    if !code.starts_with("ofp_") || code.len() < 8 {
-        return Err("缺少有效的 60 秒配对码（应以 ofp_ 开头）".into());
+}
+
+/// 解析 `litmus://connect?site=<url>&code=<ofp_...>` 深链
+pub fn parse_openflow_deep_link(uri: &str) -> Result<(String, String), String> {
+    match parse_litmus_deep_link(uri)? {
+        LitmusDeepLink::Connect { site, code } => Ok((site, code)),
+        _ => Err("深链协议必须是 litmus://connect".into()),
     }
-    Ok((site, code))
 }
 
 fn openflow_link_path(root: &Path) -> std::path::PathBuf {
@@ -1653,7 +1722,7 @@ pub fn openflow_pair_redeem_blocking(root: &Path, site: &str, code: &str, device
         return Err("OpenFlow 未返回有效的持久 PAT 凭据（ofc_*）".into());
     }
     let site_url = data["site_url"].as_str().filter(|s| !s.is_empty()).unwrap_or(base).trim_end_matches('/').to_string();
-    let admin_url = data["admin_url"].as_str().filter(|s| !s.is_empty()).map(String::from).unwrap_or_else(|| format!("{site_url}/today"));
+    let admin_url = data["admin_url"].as_str().filter(|s| !s.is_empty()).map(String::from).unwrap_or_else(|| format!("{site_url}/command"));
     let api_base = data["api_base"].as_str().filter(|s| !s.is_empty()).map(String::from).unwrap_or_else(|| format!("{site_url}/api"));
     let mcp_url = data["mcp_url"].as_str().filter(|s| !s.is_empty()).map(String::from).unwrap_or_else(|| format!("{site_url}/mcp-server.php"));
     let stored = json!({
@@ -1801,6 +1870,949 @@ pub async fn openflow_disconnect(State(st): State<Arc<AppState>>, h: HeaderMap) 
     let _ = std::fs::remove_file(openflow_link_path(&root));
     audit_log(&root.join(".litmus/local"), "openflow-disconnect", &json!({}));
     Json(json!({ "ok": true, "linked": false })).into_response()
+}
+
+// ═══════════ OpenFlow v2 双向知识/画布推拉 + 三库批量发文管理 + litmus://note/ 深链 ═══════════
+
+fn openflow_notes_map_path(root: &Path) -> std::path::PathBuf {
+    root.join(".litmus/local").join("openflow-notes.json")
+}
+
+fn load_openflow_notes_map(root: &Path) -> Value {
+    let raw = std::fs::read_to_string(openflow_notes_map_path(root)).ok();
+    let mut v = raw
+        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+        .filter(|v| v.is_object())
+        .unwrap_or_else(|| json!({}));
+    if !v.get("by_id").map(|x| x.is_object()).unwrap_or(false) {
+        v["by_id"] = json!({});
+    }
+    if !v.get("by_path").map(|x| x.is_object()).unwrap_or(false) {
+        v["by_path"] = json!({});
+    }
+    v
+}
+
+fn save_openflow_notes_map(root: &Path, map: &Value) {
+    let dir = root.join(".litmus/local");
+    let _ = std::fs::create_dir_all(&dir);
+    let _ = std::fs::write(openflow_notes_map_path(root), serde_json::to_vec_pretty(map).unwrap_or_default());
+}
+
+fn openflow_sync_state_path(root: &Path) -> std::path::PathBuf {
+    root.join(".litmus/local").join("openflow-sync.json")
+}
+
+fn load_openflow_sync_state(root: &Path) -> Value {
+    let raw = std::fs::read_to_string(openflow_sync_state_path(root)).ok();
+    let mut v = raw
+        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+        .filter(|v| v.is_object())
+        .unwrap_or_else(|| json!({}));
+    if !v.get("pulled_paths").map(|x| x.is_object()).unwrap_or(false) {
+        v["pulled_paths"] = json!({});
+    }
+    if !v.get("pulled_hashes").map(|x| x.is_object()).unwrap_or(false) {
+        v["pulled_hashes"] = json!({});
+    }
+    v
+}
+
+fn save_openflow_sync_state(root: &Path, state: &Value) {
+    let dir = root.join(".litmus/local");
+    let _ = std::fs::create_dir_all(&dir);
+    let _ = std::fs::write(openflow_sync_state_path(root), serde_json::to_vec_pretty(state).unwrap_or_default());
+}
+
+fn openflow_auth(root: &Path) -> Result<(String, String, String), String> {
+    let Some(link) = load_openflow_link(root) else {
+        return Err("尚未关联 OpenFlow 后台：请先通过 /openflow 配对码或 litmus://connect 深链绑定".into());
+    };
+    let site = link["site_url"].as_str().unwrap_or("").trim().trim_end_matches('/').to_string();
+    let token = link["token"].as_str().unwrap_or("").trim().to_string();
+    let device = link["device"].as_str().filter(|s| !s.is_empty()).unwrap_or("Litmus Desktop").to_string();
+    if site.is_empty() || token.is_empty() {
+        return Err("OpenFlow 关联凭据不完整，请重新配对".into());
+    }
+    Ok((site, token, device))
+}
+
+fn openflow_api_error(status: u16, raw: &Value, default_msg: &str) -> String {
+    let msg = raw["error"].as_str().filter(|s| !s.is_empty()).unwrap_or(default_msg);
+    if status == 401 || status == 403 {
+        format!("OpenFlow 鉴权或权限不足（HTTP {status}）：{msg}")
+    } else {
+        format!("OpenFlow 请求失败（HTTP {status}）：{msg}")
+    }
+}
+
+/// 生成与 OpenFlow 侧一致的稳定 note_id（`lm_` + sha256 前 12 位 hex）
+pub fn openflow_stable_note_id(seed: &str) -> String {
+    let mut h = Sha256::new();
+    h.update(seed.as_bytes());
+    let hex_str = hex::encode(h.finalize());
+    format!("lm_{}", &hex_str[..12])
+}
+
+/// 从 Markdown frontmatter 提取简单键值（单行 `key: value` 与 `tags: [a, b]`）
+fn extract_frontmatter_field(md: &str, key: &str) -> Option<String> {
+    let body = md.strip_prefix("---\n").or_else(|| md.strip_prefix("---\r\n"))?;
+    let end = body.find("\n---").or_else(|| body.find("\r\n---"))?;
+    for line in body[..end].lines() {
+        if let Some((k, v)) = line.split_once(':') {
+            if k.trim().eq_ignore_ascii_case(key) {
+                let val = v.trim().trim_matches('"').trim_matches('\'').trim();
+                if !val.is_empty() {
+                    return Some(val.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+fn extract_frontmatter_tags(md: &str) -> Vec<String> {
+    let Some(body) = md.strip_prefix("---\n").or_else(|| md.strip_prefix("---\r\n")) else {
+        return Vec::new();
+    };
+    let Some(end) = body.find("\n---").or_else(|| body.find("\r\n---")) else {
+        return Vec::new();
+    };
+    let fm = &body[..end];
+    let mut out = Vec::new();
+    let mut in_tags_list = false;
+    for line in fm.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("tags:") {
+            let r = rest.trim();
+            if r.starts_with('[') && r.ends_with(']') {
+                for item in r[1..r.len() - 1].split(',') {
+                    let t = item.trim().trim_matches('"').trim_matches('\'').trim();
+                    if !t.is_empty() {
+                        out.push(t.to_string());
+                    }
+                }
+                in_tags_list = false;
+            } else if !r.is_empty() {
+                for item in r.split([',', '，']) {
+                    let t = item.trim().trim_matches('"').trim_matches('\'').trim();
+                    if !t.is_empty() {
+                        out.push(t.to_string());
+                    }
+                }
+                in_tags_list = false;
+            } else {
+                in_tags_list = true;
+            }
+            continue;
+        }
+        if in_tags_list {
+            if let Some(item) = trimmed.strip_prefix("- ") {
+                let t = item.trim().trim_matches('"').trim_matches('\'').trim();
+                if !t.is_empty() {
+                    out.push(t.to_string());
+                }
+            } else if !trimmed.is_empty() {
+                in_tags_list = false;
+            }
+        }
+    }
+    out
+}
+
+fn record_openflow_note_mapping(root: &Path, note_id: &str, path: &str, title: &str, meta: &Value) {
+    if note_id.is_empty() || path.is_empty() {
+        return;
+    }
+    let mut map = load_openflow_notes_map(root);
+    map["by_id"][note_id] = json!({
+        "path": path,
+        "title": title,
+        "updated_at": now_secs(),
+        "meta": meta,
+    });
+    map["by_path"][path] = json!(note_id);
+    save_openflow_notes_map(root, &map);
+}
+
+fn existing_note_id_for_path(root: &Path, path: &str, md: &str) -> String {
+    let map = load_openflow_notes_map(root);
+    if let Some(id) = map["by_path"][path].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+        return id.to_string();
+    }
+    if let Some(id) = extract_frontmatter_field(md, "openflow_note_id")
+        .or_else(|| extract_frontmatter_field(md, "note_id"))
+        .or_else(|| extract_frontmatter_field(md, "openflow_id"))
+    {
+        return id;
+    }
+    openflow_stable_note_id(path)
+}
+
+/// 解析 `litmus://note/<note_id>` 到本地库文档相对路径
+pub fn resolve_openflow_note_path(root: &Path, note_id: &str, explicit_path: Option<&str>) -> Option<(String, String)> {
+    // 0. 显式携带 path 参数
+    if let Some(p) = explicit_path.map(str::trim).filter(|s| !s.is_empty()) {
+        if kernel_core::is_safe_doc_path(p) && root.join(p).is_file() {
+            let title = std::fs::read_to_string(root.join(p))
+                .ok()
+                .map(|md| title_of_md(&md, p.rsplit('/').next().unwrap_or(p).trim_end_matches(".md")))
+                .unwrap_or_else(|| p.to_string());
+            return Some((p.to_string(), title));
+        }
+    }
+    let nid = note_id.trim();
+    if nid.is_empty() {
+        return None;
+    }
+
+    // 1. 本地映射表 `.litmus/local/openflow-notes.json`
+    let map = load_openflow_notes_map(root);
+    if let Some(entry) = map["by_id"].get(nid) {
+        if let Some(p) = entry["path"].as_str() {
+            if kernel_core::is_safe_doc_path(p) && root.join(p).is_file() {
+                let title = entry["title"].as_str().filter(|s| !s.is_empty()).unwrap_or(p).to_string();
+                return Some((p.to_string(), title));
+            }
+        }
+    }
+
+    // 2. 已拉取路径映射 `.litmus/local/openflow-sync.json`
+    let sync_st = load_openflow_sync_state(root);
+    if let Some(p) = sync_st["pulled_paths"].get(nid).and_then(|v| v.as_str()) {
+        if kernel_core::is_safe_doc_path(p) && root.join(p).is_file() {
+            let title = std::fs::read_to_string(root.join(p))
+                .ok()
+                .map(|md| title_of_md(&md, p.rsplit('/').next().unwrap_or(p).trim_end_matches(".md")))
+                .unwrap_or_else(|| p.to_string());
+            return Some((p.to_string(), title));
+        }
+    }
+
+    // 3. note_id 直接就是相对路径
+    for candidate in [nid.to_string(), format!("{nid}.md"), format!("Notes/{nid}.md")] {
+        if kernel_core::is_safe_doc_path(&candidate) && root.join(&candidate).is_file() {
+            let title = std::fs::read_to_string(root.join(&candidate))
+                .ok()
+                .map(|md| title_of_md(&md, candidate.rsplit('/').next().unwrap_or(&candidate).trim_end_matches(".md")))
+                .unwrap_or_else(|| candidate.clone());
+            return Some((candidate, title));
+        }
+    }
+
+    // 4. 遍历库内文档匹配 frontmatter / stem / OpenFlow 同口径 sha256(title) 或 sha256(path)
+    let notes_dir = root.join("Notes");
+    if !notes_dir.is_dir() {
+        return None;
+    }
+    let mut stack = vec![notes_dir];
+    while let Some(dir) = stack.pop() {
+        let Ok(rd) = std::fs::read_dir(&dir) else { continue };
+        for ent in rd.flatten() {
+            let p = ent.path();
+            if p.is_dir() {
+                stack.push(p);
+                continue;
+            }
+            if p.extension().and_then(|e| e.to_str()) != Some("md") {
+                continue;
+            }
+            let Ok(rel_p) = p.strip_prefix(root) else { continue };
+            let rel = rel_p.to_string_lossy().replace('\\', "/");
+            let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or("");
+            if stem == nid || openflow_stable_note_id(&rel) == nid {
+                let title = std::fs::read_to_string(&p)
+                    .ok()
+                    .map(|md| title_of_md(&md, stem))
+                    .unwrap_or_else(|| stem.to_string());
+                return Some((rel, title));
+            }
+            if let Ok(md) = std::fs::read_to_string(&p) {
+                let fm_match = ["openflow_note_id", "note_id", "openflow_id"]
+                    .iter()
+                    .any(|k| extract_frontmatter_field(&md, k).as_deref() == Some(nid));
+                let title = title_of_md(&md, stem);
+                if fm_match || openflow_stable_note_id(&title) == nid {
+                    return Some((rel, title));
+                }
+            }
+        }
+    }
+    None
+}
+
+fn sanitize_filename_segment(raw: &str, fallback: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .map(|c| match c {
+            '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' | '\0' | '\n' | '\r' | '\t' => ' ',
+            _ => c,
+        })
+        .collect();
+    let collapsed = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+    let trimmed = collapsed.trim_matches(['.', ' ', '-']);
+    let out: String = trimmed.chars().take(64).collect();
+    if out.is_empty() { fallback.to_string() } else { out }
+}
+
+fn openflow_pull_subdir(kind: &str, project_id: &str) -> String {
+    match kind {
+        "project_doc" => {
+            let pid = sanitize_filename_segment(project_id, "默认项目");
+            format!("Notes/OpenFlow/项目文档/{pid}")
+        }
+        "prodeck_project" => "Notes/OpenFlow/ProDeck".into(),
+        "canvas_snapshot" => "Notes/OpenFlow/画布快照".into(),
+        "weekly_review" => "Notes/OpenFlow/经营周报".into(),
+        "verified_playbook" => "Notes/OpenFlow/已验证打法".into(),
+        "knowledge" => "Notes/OpenFlow/知识".into(),
+        "article" => "Notes/OpenFlow/文章".into(),
+        "clip" => "Notes/OpenFlow/剪藏".into(),
+        _ => "Notes/OpenFlow/其他".into(),
+    }
+}
+
+fn yaml_quote(s: &str) -> String {
+    format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\"").replace('\n', " "))
+}
+
+fn format_openflow_pulled_md(it: &Value) -> String {
+    let id = it["id"].as_str().unwrap_or("");
+    let kind = it["kind"].as_str().unwrap_or("knowledge");
+    let source = it["source"].as_str().unwrap_or("openflow");
+    let project_id = it["project_id"].as_str().unwrap_or("");
+    let updated_at = it["updated_at"].as_str().unwrap_or("");
+    let title = it["title"].as_str().filter(|s| !s.is_empty()).unwrap_or(id);
+    let raw_content = it["content"].as_str().unwrap_or("");
+    let mut tags: Vec<String> = it["tags"]
+        .as_array()
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_str().map(str::trim).filter(|s| !s.is_empty()).map(String::from))
+                .collect()
+        })
+        .unwrap_or_default();
+    if !tags.iter().any(|t| t.eq_ignore_ascii_case("OpenFlow")) {
+        tags.insert(0, "OpenFlow".into());
+    }
+    let body = if kind == "canvas_snapshot" {
+        format!("```json\n{}\n```", raw_content.trim())
+    } else {
+        html_to_md(raw_content)
+    };
+    let mut fm = String::from("---\n");
+    fm.push_str(&format!("openflow_id: {}\n", yaml_quote(id)));
+    fm.push_str(&format!("openflow_kind: {}\n", yaml_quote(kind)));
+    fm.push_str(&format!("openflow_source: {}\n", yaml_quote(source)));
+    if !project_id.is_empty() {
+        fm.push_str(&format!("openflow_project_id: {}\n", yaml_quote(project_id)));
+    }
+    if !updated_at.is_empty() {
+        fm.push_str(&format!("openflow_updated_at: {}\n", yaml_quote(updated_at)));
+    }
+    let tags_yaml = tags.iter().map(|t| yaml_quote(t)).collect::<Vec<_>>().join(", ");
+    fm.push_str(&format!("tags: [{tags_yaml}]\n---\n\n"));
+    if body.trim_start().starts_with("# ") {
+        format!("{fm}{}\n", body.trim())
+    } else {
+        format!("{fm}# {title}\n\n{}\n", body.trim())
+    }
+}
+
+/// 调用 OpenFlow `GET /api/plugin/connector-litmus/knowledge/pull`
+pub fn openflow_pull_blocking(
+    root: &Path,
+    since: &str,
+    project_id: &str,
+    include_clips: bool,
+) -> Result<Value, String> {
+    let (site, token, _) = openflow_auth(root)?;
+    let mut qs = Vec::new();
+    if !since.trim().is_empty() {
+        qs.push(format!("since={}", percent_encode_query(since.trim())));
+    }
+    if !project_id.trim().is_empty() {
+        qs.push(format!("project_id={}", percent_encode_query(project_id.trim())));
+    }
+    qs.push(format!("clips={}", if include_clips { "1" } else { "0" }));
+    let url = format!("{site}/api/plugin/connector-litmus/knowledge/pull?{}", qs.join("&"));
+    let resp = http()?
+        .get(&url)
+        .bearer_auth(&token)
+        .send()
+        .map_err(|e| format!("无法连接 OpenFlow：{e}"))?;
+    let status = resp.status().as_u16();
+    let raw: Value = resp.json().unwrap_or_else(|_| json!({}));
+    if !(200..300).contains(&status) || raw.get("ok") == Some(&Value::Bool(false)) {
+        return Err(openflow_api_error(status, &raw, "拉取 OpenFlow 知识包失败"));
+    }
+    let mut data = unwrap_plugin_envelope(&raw);
+    let st = load_openflow_sync_state(root);
+    data["site_url"] = json!(site);
+    data["last_pull_at"] = st["last_pull_at"].clone();
+    data["last_etag"] = st["last_etag"].clone();
+    Ok(data)
+}
+
+/// 调用 OpenFlow `POST /api/plugin/connector-litmus/knowledge/push`
+pub fn openflow_push_blocking(root: &Path, payload: &Value) -> Result<Value, String> {
+    let (site, token, _) = openflow_auth(root)?;
+    let url = format!("{site}/api/plugin/connector-litmus/knowledge/push");
+    let resp = http()?
+        .post(&url)
+        .bearer_auth(&token)
+        .json(payload)
+        .send()
+        .map_err(|e| format!("无法连接 OpenFlow：{e}"))?;
+    let status = resp.status().as_u16();
+    let raw: Value = resp.json().unwrap_or_else(|_| json!({}));
+    if !(200..300).contains(&status) || raw.get("ok") == Some(&Value::Bool(false)) {
+        return Err(openflow_api_error(status, &raw, "推送到 OpenFlow 失败"));
+    }
+    let mut data = unwrap_plugin_envelope(&raw);
+    data["site_url"] = json!(site);
+    Ok(data)
+}
+
+/// 调用 OpenFlow `GET /api/plugin/connector-litmus/library/list`
+pub fn openflow_library_list_blocking(root: &Path, params: &HashMap<String, String>) -> Result<Value, String> {
+    let (site, token, _) = openflow_auth(root)?;
+    let mut qs = Vec::new();
+    for k in ["library", "status", "project_id", "q", "limit", "offset"] {
+        if let Some(v) = params.get(k).map(|s| s.trim()).filter(|s| !s.is_empty()) {
+            qs.push(format!("{k}={}", percent_encode_query(v)));
+        }
+    }
+    let url = if qs.is_empty() {
+        format!("{site}/api/plugin/connector-litmus/library/list")
+    } else {
+        format!("{site}/api/plugin/connector-litmus/library/list?{}", qs.join("&"))
+    };
+    let resp = http()?
+        .get(&url)
+        .bearer_auth(&token)
+        .send()
+        .map_err(|e| format!("无法连接 OpenFlow：{e}"))?;
+    let status = resp.status().as_u16();
+    let raw: Value = resp.json().unwrap_or_else(|_| json!({}));
+    if !(200..300).contains(&status) || raw.get("ok") == Some(&Value::Bool(false)) {
+        return Err(openflow_api_error(status, &raw, "查询 OpenFlow 三库列表失败"));
+    }
+    let mut data = unwrap_plugin_envelope(&raw);
+    data["site_url"] = json!(site);
+    Ok(data)
+}
+
+/// 调用 OpenFlow `POST /api/plugin/connector-litmus/articles/publish`
+pub fn openflow_publish_article_blocking(root: &Path, payload: &Value) -> Result<Value, String> {
+    let (site, token, _) = openflow_auth(root)?;
+    let url = format!("{site}/api/plugin/connector-litmus/articles/publish");
+    let resp = http()?
+        .post(&url)
+        .bearer_auth(&token)
+        .json(payload)
+        .send()
+        .map_err(|e| format!("无法连接 OpenFlow：{e}"))?;
+    let status = resp.status().as_u16();
+    let raw: Value = resp.json().unwrap_or_else(|_| json!({}));
+    if !(200..300).contains(&status) || raw.get("ok") == Some(&Value::Bool(false)) {
+        return Err(openflow_api_error(status, &raw, "发布文章到 OpenFlow 失败"));
+    }
+    let mut data = unwrap_plugin_envelope(&raw);
+    if let Some(rel_url) = data["url"].as_str() {
+        if rel_url.starts_with('/') {
+            data["full_url"] = json!(format!("{site}{rel_url}"));
+        } else if rel_url.starts_with("http://") || rel_url.starts_with("https://") {
+            data["full_url"] = json!(rel_url);
+        }
+    }
+    data["site_url"] = json!(site);
+    Ok(data)
+}
+
+/// 调用 OpenFlow `POST /api/plugin/connector-litmus/library/batch`
+pub fn openflow_library_batch_blocking(root: &Path, operations: &[Value]) -> Result<Value, String> {
+    if operations.is_empty() {
+        return Err("operations 不能为空数组".into());
+    }
+    if operations.len() > 100 {
+        return Err("单次批量操作最多支持 100 条".into());
+    }
+    let (site, token, _) = openflow_auth(root)?;
+    let url = format!("{site}/api/plugin/connector-litmus/library/batch");
+    let resp = http()?
+        .post(&url)
+        .bearer_auth(&token)
+        .json(&json!({ "operations": operations }))
+        .send()
+        .map_err(|e| format!("无法连接 OpenFlow：{e}"))?;
+    let status = resp.status().as_u16();
+    let raw: Value = resp.json().unwrap_or_else(|_| json!({}));
+    if !(200..300).contains(&status) {
+        return Err(openflow_api_error(status, &raw, "OpenFlow 三库批量操作失败"));
+    }
+    let mut data = unwrap_plugin_envelope(&raw);
+    data["site_url"] = json!(site);
+    Ok(data)
+}
+
+/// 从本地库文档补全推送/发文载荷的 title、content、tags
+fn hydrate_local_doc_payload(root: &Path, obj: &mut serde_json::Map<String, Value>, as_html: bool) -> Result<Option<(String, String)>, String> {
+    let Some(path) = obj.get("path").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()).map(String::from) else {
+        return Ok(None);
+    };
+    if !kernel_core::is_safe_doc_path(&path) {
+        return Err(format!("只能读取库内 Notes/ 下的文档：{path}"));
+    }
+    let md = std::fs::read_to_string(root.join(&path)).map_err(|_| format!("读不到这篇文档：{path}"))?;
+    let fallback_title = path.rsplit('/').next().unwrap_or(&path).trim_end_matches(".md");
+    let title = obj
+        .get("title")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .unwrap_or_else(|| title_of_md(&md, fallback_title));
+    obj.insert("title".into(), json!(title));
+
+    let has_content = obj
+        .get("content")
+        .and_then(|v| v.as_str())
+        .map(|s| !s.trim().is_empty())
+        .unwrap_or(false);
+    if !has_content {
+        let body = body_without_title(&md);
+        let content = if as_html {
+            let html = kernel_core::to_html(&kernel_core::from_markdown(&body).unwrap_or_default());
+            html.split("<body>").nth(1).and_then(|b| b.split("</body>").next()).unwrap_or(&html).to_string()
+        } else {
+            body
+        };
+        obj.insert("content".into(), json!(content));
+    }
+
+    let has_tags = obj
+        .get("tags")
+        .map(|v| match v {
+            Value::Array(a) => !a.is_empty(),
+            Value::String(s) => !s.trim().is_empty(),
+            _ => false,
+        })
+        .unwrap_or(false);
+    if !has_tags {
+        let fm_tags = extract_frontmatter_tags(&md);
+        if !fm_tags.is_empty() {
+            obj.insert("tags".into(), json!(fm_tags));
+        }
+    }
+
+    let note_id = obj
+        .get("note_id")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .unwrap_or_else(|| existing_note_id_for_path(root, &path, &md));
+    obj.insert("note_id".into(), json!(note_id));
+
+    obj.remove("path");
+    obj.remove("format");
+    Ok(Some((path, title)))
+}
+
+/// GET /connectors/openflow/note?id=<note_id>&path=<optional>：将 `litmus://note/<id>` 解析为本地库文档路径
+pub async fn openflow_note_resolve(
+    State(st): State<Arc<AppState>>,
+    h: HeaderMap,
+    Query(params): Query<HashMap<String, String>>,
+) -> impl IntoResponse {
+    if let Err(e) = check_token(&st, &h) {
+        return e.into_response();
+    }
+    let id = params
+        .get("id")
+        .or_else(|| params.get("note_id"))
+        .map(|s| s.trim().to_string())
+        .unwrap_or_default();
+    let explicit_path = params.get("path").map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+    let root = st.kernel.lock().unwrap().vault.root.clone();
+    match resolve_openflow_note_path(&root, &id, explicit_path.as_deref()) {
+        Some((path, title)) => Json(json!({
+            "found": true,
+            "note_id": id,
+            "path": path,
+            "title": title,
+            "deep_link": format!("litmus://note/{}", percent_encode_query(&id)),
+        }))
+        .into_response(),
+        None => Json(json!({
+            "found": false,
+            "note_id": id,
+        }))
+        .into_response(),
+    }
+}
+
+/// POST /connectors/openflow/deep-link { uri }：解析任意 `litmus://` 深链
+pub async fn openflow_deep_link(State(st): State<Arc<AppState>>, h: HeaderMap, body: Bytes) -> impl IntoResponse {
+    if let Err(e) = check_token(&st, &h) {
+        return e.into_response();
+    }
+    let req: Value = serde_json::from_slice(&body).unwrap_or(json!({}));
+    let uri = req["uri"].as_str().unwrap_or("").trim();
+    match parse_litmus_deep_link(uri) {
+        Ok(LitmusDeepLink::Connect { site, code }) => {
+            Json(json!({ "ok": true, "action": "connect", "site": site, "code": code, "uri": uri })).into_response()
+        }
+        Ok(LitmusDeepLink::Note { note_id, path }) => {
+            let root = st.kernel.lock().unwrap().vault.root.clone();
+            match resolve_openflow_note_path(&root, &note_id, path.as_deref()) {
+                Some((resolved, title)) => Json(json!({
+                    "ok": true,
+                    "action": "note",
+                    "note_id": note_id,
+                    "found": true,
+                    "path": resolved,
+                    "title": title,
+                }))
+                .into_response(),
+                None => Json(json!({
+                    "ok": true,
+                    "action": "note",
+                    "note_id": note_id,
+                    "found": false,
+                }))
+                .into_response(),
+            }
+        }
+        Ok(LitmusDeepLink::Quick) => Json(json!({ "ok": true, "action": "quick" })).into_response(),
+        Ok(LitmusDeepLink::Compose { text }) => Json(json!({ "ok": true, "action": "compose", "text": text })).into_response(),
+        Err(e) => err(StatusCode::BAD_REQUEST, e).into_response(),
+    }
+}
+
+/// GET /connectors/openflow/pull?since=...&project_id=...&clips=1：预览 OpenFlow 增量拉取包
+pub async fn openflow_pull_preview(
+    State(st): State<Arc<AppState>>,
+    h: HeaderMap,
+    Query(params): Query<HashMap<String, String>>,
+) -> impl IntoResponse {
+    if let Err(e) = check_token(&st, &h) {
+        return e.into_response();
+    }
+    let since = params.get("since").cloned().unwrap_or_default();
+    let project_id = params.get("project_id").cloned().unwrap_or_default();
+    let include_clips = params.get("clips").map(|v| v != "0" && v != "false").unwrap_or(true);
+    let root = st.kernel.lock().unwrap().vault.root.clone();
+    match tokio::task::spawn_blocking(move || openflow_pull_blocking(&root, &since, &project_id, include_clips))
+        .await
+        .unwrap_or_else(|e| Err(e.to_string()))
+    {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => err(StatusCode::BAD_GATEWAY, e).into_response(),
+    }
+}
+
+/// POST /connectors/openflow/pull { since?, use_last_since?, project_id?, clips?, import?, kinds?, only_ids? }
+pub async fn openflow_pull(State(st): State<Arc<AppState>>, h: HeaderMap, body: Bytes) -> impl IntoResponse {
+    if let Err(e) = check_token(&st, &h) {
+        return e.into_response();
+    }
+    let req: Value = serde_json::from_slice(&body).unwrap_or(json!({}));
+    let root = st.kernel.lock().unwrap().vault.root.clone();
+    let mut since = req["since"].as_str().unwrap_or("").trim().to_string();
+    if since.is_empty() && req["use_last_since"].as_bool().unwrap_or(false) {
+        let sync_st = load_openflow_sync_state(&root);
+        since = sync_st["last_pull_at"].as_str().unwrap_or("").to_string();
+    }
+    let project_id = req["project_id"].as_str().unwrap_or("").trim().to_string();
+    let include_clips = req["clips"].as_bool().unwrap_or(true);
+    let do_import = req["import"].as_bool().unwrap_or(true);
+    let kinds_filter: Vec<String> = req["kinds"]
+        .as_array()
+        .map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect())
+        .unwrap_or_default();
+    let ids_filter: Vec<String> = req["only_ids"]
+        .as_array()
+        .map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect())
+        .unwrap_or_default();
+
+    let root2 = root.clone();
+    let bundle = match tokio::task::spawn_blocking(move || openflow_pull_blocking(&root2, &since, &project_id, include_clips))
+        .await
+        .unwrap_or_else(|e| Err(e.to_string()))
+    {
+        Ok(v) => v,
+        Err(e) => return err(StatusCode::BAD_GATEWAY, e).into_response(),
+    };
+
+    if !do_import {
+        return Json(bundle).into_response();
+    }
+
+    let items = bundle["items"].as_array().cloned().unwrap_or_default();
+    let mut sync_st = load_openflow_sync_state(&root);
+    let mut written = Vec::new();
+    let mut skipped = 0usize;
+    let mut errors = Vec::new();
+
+    for it in &items {
+        let id = it["id"].as_str().unwrap_or("").trim();
+        let kind = it["kind"].as_str().unwrap_or("knowledge").trim();
+        if !kinds_filter.is_empty() && !kinds_filter.iter().any(|k| k == kind) {
+            skipped += 1;
+            continue;
+        }
+        if !ids_filter.is_empty() && !ids_filter.iter().any(|x| x == id) {
+            skipped += 1;
+            continue;
+        }
+        let title = it["title"].as_str().filter(|s| !s.is_empty()).unwrap_or(if id.is_empty() { "OpenFlow 条目" } else { id });
+        let proj = it["project_id"].as_str().unwrap_or("");
+        let rel = if !id.is_empty() {
+            sync_st["pulled_paths"]
+                .get(id)
+                .and_then(|v| v.as_str())
+                .filter(|p| kernel_core::is_safe_doc_path(p))
+                .map(String::from)
+        } else {
+            None
+        }
+        .unwrap_or_else(|| {
+            let dir = openflow_pull_subdir(kind, proj);
+            let stem = sanitize_filename_segment(title, "item");
+            let suffix = if id.is_empty() { String::new() } else { format!("-{}", &key_id(id)[..6]) };
+            format!("{dir}/{stem}{suffix}.md")
+        });
+
+        let md = format_openflow_pulled_md(it);
+        let md_hash = key_id(&md);
+        let target_exists = root.join(&rel).is_file();
+        let unchanged = target_exists
+            && ((!id.is_empty() && sync_st["pulled_hashes"].get(id).and_then(|v| v.as_str()) == Some(md_hash.as_str()))
+                || std::fs::read_to_string(root.join(&rel)).ok().as_deref() == Some(md.as_str()));
+        if unchanged {
+            skipped += 1;
+            if !id.is_empty() {
+                sync_st["pulled_paths"][id] = json!(rel);
+                sync_st["pulled_hashes"][id] = json!(md_hash);
+            }
+            continue;
+        }
+
+        let put_res = {
+            let mut k = st.kernel.lock().unwrap();
+            k.put_doc(&rel, &md)
+        };
+        match put_res {
+            Ok(()) => {
+                if !id.is_empty() {
+                    sync_st["pulled_paths"][id] = json!(rel);
+                    sync_st["pulled_hashes"][id] = json!(md_hash);
+                    record_openflow_note_mapping(&root, id, &rel, title, &json!({ "kind": kind, "pulled": true }));
+                }
+                written.push(json!({ "id": id, "kind": kind, "title": title, "path": rel }));
+            }
+            Err(e) => {
+                errors.push(json!({ "id": id, "path": rel, "error": e.to_string() }));
+            }
+        }
+    }
+
+    if let Some(gen_at) = bundle["generated_at"].as_str().filter(|s| !s.is_empty()) {
+        sync_st["last_pull_at"] = json!(gen_at);
+    }
+    if let Some(etag) = bundle["etag"].as_str().filter(|s| !s.is_empty()) {
+        sync_st["last_etag"] = json!(etag);
+    }
+    save_openflow_sync_state(&root, &sync_st);
+    audit_log(
+        &root.join(".litmus/local"),
+        "openflow-pull",
+        &json!({ "total": items.len(), "written": written.len(), "skipped": skipped, "errors": errors.len() }),
+    );
+
+    Json(json!({
+        "ok": errors.is_empty(),
+        "schema": bundle["schema"],
+        "projects": bundle["projects"],
+        "generated_at": bundle["generated_at"],
+        "etag": bundle["etag"],
+        "total": items.len(),
+        "written": written.len(),
+        "skipped": skipped,
+        "errors": errors,
+        "files": written,
+    }))
+    .into_response()
+}
+
+/// POST /connectors/openflow/push：将本地笔记推送/发射到 OpenFlow 知识库 / Offer / 三类画布 / ProDeck / 邮件管道
+pub async fn openflow_push(State(st): State<Arc<AppState>>, h: HeaderMap, body: Bytes) -> impl IntoResponse {
+    if let Err(e) = check_token(&st, &h) {
+        return e.into_response();
+    }
+    let mut req: Value = serde_json::from_slice(&body).unwrap_or(json!({}));
+    let Some(obj) = req.as_object_mut() else {
+        return err(StatusCode::BAD_REQUEST, "请求体必须是 JSON 对象").into_response();
+    };
+    let root = st.kernel.lock().unwrap().vault.root.clone();
+    let as_html = obj.get("format").and_then(|v| v.as_str()) == Some("html");
+    let local_doc = match hydrate_local_doc_payload(&root, obj, as_html) {
+        Ok(info) => info,
+        Err(e) => return err(StatusCode::BAD_REQUEST, e).into_response(),
+    };
+    let title = obj.get("title").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+    let content = obj.get("content").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+    if title.is_empty() || content.is_empty() {
+        return err(StatusCode::BAD_REQUEST, "推送到 OpenFlow 需要非空 title 与 content（或传入库内 path）").into_response();
+    }
+
+    let root2 = root.clone();
+    let payload = Value::Object(obj.clone());
+    match tokio::task::spawn_blocking(move || openflow_push_blocking(&root2, &payload))
+        .await
+        .unwrap_or_else(|e| Err(e.to_string()))
+    {
+        Ok(v) => {
+            if let Some((path, doc_title)) = local_doc {
+                let nid = v["note_id"].as_str().unwrap_or("").trim();
+                record_openflow_note_mapping(&root, nid, &path, &doc_title, &v);
+            }
+            audit_log(
+                &root.join(".litmus/local"),
+                "openflow-push",
+                &json!({ "note_id": v["note_id"], "intent": v["intent"], "project_id": v["project_id"] }),
+            );
+            Json(v).into_response()
+        }
+        Err(e) => err(StatusCode::BAD_GATEWAY, e).into_response(),
+    }
+}
+
+/// GET /connectors/openflow/library?library=all|articles|knowledge|pages&status=...&project_id=...&q=...&limit=...&offset=...
+pub async fn openflow_library_list(
+    State(st): State<Arc<AppState>>,
+    h: HeaderMap,
+    Query(params): Query<HashMap<String, String>>,
+) -> impl IntoResponse {
+    if let Err(e) = check_token(&st, &h) {
+        return e.into_response();
+    }
+    let root = st.kernel.lock().unwrap().vault.root.clone();
+    match tokio::task::spawn_blocking(move || openflow_library_list_blocking(&root, &params))
+        .await
+        .unwrap_or_else(|e| Err(e.to_string()))
+    {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => err(StatusCode::BAD_GATEWAY, e).into_response(),
+    }
+}
+
+/// POST /connectors/openflow/articles/publish：Litmus 一键发文 / 更新文章（支持传本地 path 或直接传 title/content）
+pub async fn openflow_publish_article(State(st): State<Arc<AppState>>, h: HeaderMap, body: Bytes) -> impl IntoResponse {
+    if let Err(e) = check_token(&st, &h) {
+        return e.into_response();
+    }
+    let mut req: Value = serde_json::from_slice(&body).unwrap_or(json!({}));
+    let Some(obj) = req.as_object_mut() else {
+        return err(StatusCode::BAD_REQUEST, "请求体必须是 JSON 对象").into_response();
+    };
+    let root = st.kernel.lock().unwrap().vault.root.clone();
+    let as_html = obj.get("format").and_then(|v| v.as_str()) == Some("html");
+    let local_doc = match hydrate_local_doc_payload(&root, obj, as_html) {
+        Ok(info) => info,
+        Err(e) => return err(StatusCode::BAD_REQUEST, e).into_response(),
+    };
+    let note_id_hint = obj.remove("note_id").and_then(|v| v.as_str().map(String::from)).unwrap_or_default();
+    let title = obj.get("title").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+    let content = obj.get("content").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+    if title.is_empty() || content.is_empty() {
+        return err(StatusCode::BAD_REQUEST, "发文需要非空 title 与 content（或传入库内 path）").into_response();
+    }
+
+    let root2 = root.clone();
+    let payload = Value::Object(obj.clone());
+    match tokio::task::spawn_blocking(move || openflow_publish_article_blocking(&root2, &payload))
+        .await
+        .unwrap_or_else(|e| Err(e.to_string()))
+    {
+        Ok(v) => {
+            if let Some((path, doc_title)) = local_doc {
+                let nid = if !note_id_hint.is_empty() {
+                    note_id_hint
+                } else {
+                    v["id"].as_str().unwrap_or("").to_string()
+                };
+                record_openflow_note_mapping(&root, &nid, &path, &doc_title, &json!({ "article_id": v["id"], "slug": v["slug"], "status": v["status"] }));
+            }
+            audit_log(
+                &root.join(".litmus/local"),
+                "openflow-article-publish",
+                &json!({ "id": v["id"], "slug": v["slug"], "status": v["status"], "downgraded": v["downgraded_to_draft"] }),
+            );
+            Json(v).into_response()
+        }
+        Err(e) => err(StatusCode::BAD_GATEWAY, e).into_response(),
+    }
+}
+
+/// POST /connectors/openflow/library/batch { operations: [...] }：三库批量操作（自动支持从本地 path 填充内容）
+pub async fn openflow_library_batch(State(st): State<Arc<AppState>>, h: HeaderMap, body: Bytes) -> impl IntoResponse {
+    if let Err(e) = check_token(&st, &h) {
+        return e.into_response();
+    }
+    let req: Value = serde_json::from_slice(&body).unwrap_or(json!({}));
+    let Some(raw_ops) = req.get("operations").and_then(|v| v.as_array()) else {
+        return err(StatusCode::BAD_REQUEST, "需要 operations 数组").into_response();
+    };
+    if raw_ops.is_empty() {
+        return err(StatusCode::BAD_REQUEST, "operations 不能为空数组").into_response();
+    }
+    if raw_ops.len() > 100 {
+        return err(StatusCode::BAD_REQUEST, "单次批量操作最多支持 100 条").into_response();
+    }
+    let root = st.kernel.lock().unwrap().vault.root.clone();
+    let mut ops = Vec::with_capacity(raw_ops.len());
+    let mut mapped_docs: Vec<(String, String, String)> = Vec::new();
+    for item in raw_ops {
+        let mut cloned = item.clone();
+        if let Some(obj) = cloned.as_object_mut() {
+            let as_html = obj.get("format").and_then(|v| v.as_str()) == Some("html");
+            match hydrate_local_doc_payload(&root, obj, as_html) {
+                Ok(Some((path, title))) => {
+                    let nid = obj.get("note_id").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                    if obj.get("op").and_then(|v| v.as_str()) == Some("upsert_knowledge") && obj.get("source_id").is_none() && !nid.is_empty() {
+                        obj.insert("source_id".into(), json!(nid));
+                    }
+                    obj.remove("note_id");
+                    mapped_docs.push((nid, path, title));
+                }
+                Ok(None) => {}
+                Err(e) => return err(StatusCode::BAD_REQUEST, e).into_response(),
+            }
+        }
+        ops.push(cloned);
+    }
+
+    let root2 = root.clone();
+    match tokio::task::spawn_blocking(move || openflow_library_batch_blocking(&root2, &ops))
+        .await
+        .unwrap_or_else(|e| Err(e.to_string()))
+    {
+        Ok(v) => {
+            for (nid, path, title) in mapped_docs {
+                record_openflow_note_mapping(&root, &nid, &path, &title, &json!({ "batch": true }));
+            }
+            audit_log(
+                &root.join(".litmus/local"),
+                "openflow-library-batch",
+                &json!({ "total": v["total"], "succeeded": v["succeeded"], "failed": v["failed"] }),
+            );
+            Json(v).into_response()
+        }
+        Err(e) => err(StatusCode::BAD_GATEWAY, e).into_response(),
+    }
 }
 
 #[cfg(test)]
@@ -1959,6 +2971,415 @@ mod tests {
         assert_eq!(st_revoked["linked"], true);
         assert_eq!(st_revoked["connected"], false);
         assert_eq!(st_revoked["revoked"], true);
+
+        srv.join().unwrap();
+    }
+
+    #[test]
+    fn litmus_deep_link_parse_all_variants() {
+        assert_eq!(
+            parse_litmus_deep_link("litmus://note/lm_123456abcdef").unwrap(),
+            LitmusDeepLink::Note { note_id: "lm_123456abcdef".into(), path: None }
+        );
+        assert_eq!(
+            parse_litmus_deep_link("litmus://note/%E7%AC%94%E8%AE%B001?path=Notes%2Fdemo.md").unwrap(),
+            LitmusDeepLink::Note { note_id: "笔记01".into(), path: Some("Notes/demo.md".into()) }
+        );
+        assert_eq!(
+            parse_litmus_deep_link("litmus://note?id=alpha_doc").unwrap(),
+            LitmusDeepLink::Note { note_id: "alpha_doc".into(), path: None }
+        );
+        assert_eq!(parse_litmus_deep_link("litmus://quick").unwrap(), LitmusDeepLink::Quick);
+        assert_eq!(
+            parse_litmus_deep_link("litmus://compose?text=hello%20world").unwrap(),
+            LitmusDeepLink::Compose { text: "hello world".into() }
+        );
+        assert!(parse_litmus_deep_link("litmus://note/").is_err());
+        assert!(parse_litmus_deep_link("litmus://unknown/1").is_err());
+    }
+
+    #[test]
+    fn openflow_note_resolve_strategies() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        std::fs::create_dir_all(root.join("Notes/项目")).unwrap();
+        std::fs::write(
+            root.join("Notes/项目/定位方案.md"),
+            "---\nopenflow_note_id: fm_alpha_01\ntags: [Alpha, OpenFlow]\n---\n\n# Alpha 产品定位\n\n核心卖点。\n",
+        )
+        .unwrap();
+        std::fs::write(root.join("Notes/增长复盘.md"), "# 春季增长复盘\n\n数据总结。\n").unwrap();
+
+        // 1. frontmatter 匹配
+        let (p1, t1) = resolve_openflow_note_path(root, "fm_alpha_01", None).unwrap();
+        assert_eq!(p1, "Notes/项目/定位方案.md");
+        assert_eq!(t1, "Alpha 产品定位");
+
+        // 2. OpenFlow 同口径 sha256(title) 匹配
+        let title_id = openflow_stable_note_id("春季增长复盘");
+        let (p2, t2) = resolve_openflow_note_path(root, &title_id, None).unwrap();
+        assert_eq!(p2, "Notes/增长复盘.md");
+        assert_eq!(t2, "春季增长复盘");
+
+        // 3. 本地映射表匹配
+        record_openflow_note_mapping(root, "lm_custom_99", "Notes/增长复盘.md", "春季增长复盘", &json!({}));
+        let (p3, _) = resolve_openflow_note_path(root, "lm_custom_99", None).unwrap();
+        assert_eq!(p3, "Notes/增长复盘.md");
+
+        // 4. 相对路径匹配
+        let (p4, _) = resolve_openflow_note_path(root, "Notes/增长复盘.md", None).unwrap();
+        assert_eq!(p4, "Notes/增长复盘.md");
+
+        assert!(resolve_openflow_note_path(root, "not_exists_id", None).is_none());
+    }
+
+    #[tokio::test]
+    async fn openflow_v2_pull_push_library_publish_batch_and_routes() {
+        use axum::body::Body;
+        use axum::http::Request;
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use tower::ServiceExt;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let site = format!("http://{addr}");
+        let site_srv = site.clone();
+
+        // Mock OpenFlow connector-litmus v2 服务端（处理 7 次请求）
+        let srv = std::thread::spawn(move || {
+            for _ in 0..7 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut raw = Vec::new();
+                let mut chunk = [0u8; 4096];
+                let mut header_end = None;
+                let mut content_len = 0usize;
+                loop {
+                    let n = stream.read(&mut chunk).unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    raw.extend_from_slice(&chunk[..n]);
+                    if header_end.is_none() {
+                        if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                            header_end = Some(pos + 4);
+                            let hdr = String::from_utf8_lossy(&raw[..pos]);
+                            for line in hdr.lines() {
+                                if let Some((k, v)) = line.split_once(':') {
+                                    if k.trim().eq_ignore_ascii_case("content-length") {
+                                        content_len = v.trim().parse().unwrap_or(0);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if let Some(he) = header_end {
+                        if raw.len() >= he + content_len {
+                            break;
+                        }
+                    }
+                }
+                let req_str = String::from_utf8_lossy(&raw).to_string();
+                let req_body = header_end.map(|he| &req_str[he..]).unwrap_or("");
+                let first_line = req_str.lines().next().unwrap_or("");
+                let authed = req_str.to_ascii_lowercase().contains("authorization: bearer ofc_v2_pat_9999");
+
+                let (status, body) = if first_line.starts_with("POST /api/plugin/connector-litmus/pair/redeem") {
+                    (
+                        "200 OK",
+                        json!({
+                            "ok": true,
+                            "data": {
+                                "token": "ofc_v2_pat_9999",
+                                "token_id": "tok_v2",
+                                "scopes": ["admin.link", "kb.read", "content.draft", "content.publish", "library.manage"],
+                                "site_url": site_srv,
+                                "admin_url": format!("{site_srv}/command"),
+                                "api_base": format!("{site_srv}/api"),
+                                "mcp_url": format!("{site_srv}/mcp-server.php"),
+                            }
+                        })
+                        .to_string(),
+                    )
+                } else if !authed {
+                    ("401 Unauthorized", json!({ "ok": false, "error": "missing bearer" }).to_string())
+                } else if first_line.starts_with("GET /api/plugin/connector-litmus/knowledge/pull") {
+                    (
+                        "200 OK",
+                        json!({
+                            "ok": true,
+                            "data": {
+                                "schema": "litmus.sync.v2",
+                                "direction": "openflow_to_litmus",
+                                "project_id": "",
+                                "projects": [{ "id": "alpha-ai", "kind": "profile", "name": "Alpha AI" }],
+                                "generated_at": "2026-12-25T10:00:00Z",
+                                "count": 2,
+                                "etag": "etag_v2_001",
+                                "items": [
+                                    {
+                                        "id": "pdoc_alpha-ai_spec.md",
+                                        "kind": "project_doc",
+                                        "project_id": "alpha-ai",
+                                        "source": "project_profile:alpha-ai",
+                                        "title": "[Alpha AI] spec",
+                                        "content": "项目核心架构说明。",
+                                        "tags": ["project:alpha-ai", "ProjectDocs"],
+                                        "updated_at": "2026-12-25T09:50:00Z"
+                                    },
+                                    {
+                                        "id": "canvas_snapshot_all",
+                                        "kind": "canvas_snapshot",
+                                        "project_id": "",
+                                        "source": "openflow_canvases",
+                                        "title": "OpenFlow 云端多画布实时全景（1 个画布）",
+                                        "content": "[{\"canvas\":\"growth_canvas\",\"id\":\"c1\"}]",
+                                        "tags": ["Canvas", "OpenFlow"],
+                                        "updated_at": "2026-12-25T10:00:00Z"
+                                    }
+                                ]
+                            }
+                        })
+                        .to_string(),
+                    )
+                } else if first_line.starts_with("POST /api/plugin/connector-litmus/knowledge/push") {
+                    let parsed: Value = serde_json::from_str(req_body).unwrap_or(json!({}));
+                    assert_eq!(parsed["intent"], "websflow_canvas");
+                    assert_eq!(parsed["project_id"], "alpha-ai");
+                    assert_eq!(parsed["page_slug"], "alpha-flagship");
+                    assert_eq!(parsed["relay_via_email"], true);
+                    let nid = parsed["note_id"].as_str().unwrap_or("lm_fallback");
+                    (
+                        "200 OK",
+                        json!({
+                            "ok": true,
+                            "data": {
+                                "ok": true,
+                                "note_id": nid,
+                                "intent": "websflow_canvas",
+                                "project_id": "alpha-ai",
+                                "kb_id": "kb_01",
+                                "project_doc_file": "alpha-flagship.md",
+                                "websflow_slug": "alpha-flagship",
+                                "email_pipe_token": "PIPE9988",
+                                "litmus_deep_link": format!("litmus://note/{nid}"),
+                            }
+                        })
+                        .to_string(),
+                    )
+                } else if first_line.starts_with("GET /api/plugin/connector-litmus/library/list") {
+                    assert!(first_line.contains("library=articles"));
+                    assert!(first_line.contains("q=Litmus"));
+                    (
+                        "200 OK",
+                        json!({
+                            "ok": true,
+                            "data": {
+                                "ok": true,
+                                "schema": "litmus.library.v1",
+                                "counts": { "articles": 2, "knowledge": 3, "pages": 1, "total": 6 },
+                                "matched_total": 1,
+                                "offset": 0,
+                                "limit": 50,
+                                "items": [
+                                    { "id": "art_01", "library": "articles", "title": "Litmus 协同", "slug": "litmus-sync", "status": "published", "url": "/article/litmus-sync" }
+                                ]
+                            }
+                        })
+                        .to_string(),
+                    )
+                } else if first_line.starts_with("POST /api/plugin/connector-litmus/articles/publish") {
+                    let parsed: Value = serde_json::from_str(req_body).unwrap_or(json!({}));
+                    assert_eq!(parsed["title"], "本地长文发布");
+                    assert!(parsed["content"].as_str().unwrap_or("").contains("正文段落"));
+                    (
+                        "200 OK",
+                        json!({
+                            "ok": true,
+                            "data": {
+                                "ok": true,
+                                "id": "art_lm_pub1",
+                                "slug": "local-long-post",
+                                "status": "published",
+                                "is_update": false,
+                                "downgraded_to_draft": false,
+                                "url": "/article/local-long-post"
+                            }
+                        })
+                        .to_string(),
+                    )
+                } else if first_line.starts_with("POST /api/plugin/connector-litmus/library/batch") {
+                    let parsed: Value = serde_json::from_str(req_body).unwrap_or(json!({}));
+                    let ops = parsed["operations"].as_array().unwrap();
+                    assert_eq!(ops.len(), 2);
+                    assert_eq!(ops[0]["op"], "upsert_article");
+                    assert_eq!(ops[0]["title"], "本地长文发布");
+                    assert!(ops[0].get("path").is_none(), "path 应已在本地展开为 title/content");
+                    assert_eq!(ops[1]["op"], "archive_item");
+                    (
+                        "200 OK",
+                        json!({
+                            "ok": true,
+                            "data": {
+                                "ok": true,
+                                "total": 2,
+                                "succeeded": 2,
+                                "failed": 0,
+                                "results": [
+                                    { "index": 0, "op": "upsert_article", "ok": true, "id": "art_lm_pub1" },
+                                    { "index": 1, "op": "archive_item", "ok": true, "status": "archived" }
+                                ]
+                            }
+                        })
+                        .to_string(),
+                    )
+                } else {
+                    ("404 Not Found", json!({ "ok": false, "error": format!("unexpected {first_line}") }).to_string())
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        });
+
+        let tmp = tempfile::tempdir().unwrap();
+        let vault = kernel_core::Vault::init(tmp.path(), "TestOpenFlow").unwrap();
+        let state = crate::build_state(vault).unwrap();
+        let token = state.token.clone();
+        {
+            let mut k = state.kernel.lock().unwrap();
+            k.put_doc(
+                "Notes/本地长文.md",
+                "---\ntags: [OpenFlow, 协同]\n---\n\n# 本地长文发布\n\n这是来自本地库的正文段落。\n",
+            )
+            .unwrap();
+        }
+        let app = crate::router(state);
+
+        // 1. 配对
+        let pair_req = Request::builder()
+            .method("POST")
+            .uri("/connectors/openflow/pair")
+            .header("x-litmus-token", &token)
+            .header("content-type", "application/json")
+            .body(Body::from(
+                json!({ "deep_link": format!("litmus://connect?site={}&code=ofp_v2_pair_1234", percent_encode_query(&site)) }).to_string(),
+            ))
+            .unwrap();
+        let pair_resp = app.clone().oneshot(pair_req).await.unwrap();
+        assert_eq!(pair_resp.status(), StatusCode::OK);
+
+        // 2. 首次拉取并落盘进 Notes/OpenFlow/
+        let pull_req = Request::builder()
+            .method("POST")
+            .uri("/connectors/openflow/pull")
+            .header("x-litmus-token", &token)
+            .header("content-type", "application/json")
+            .body(Body::from(json!({ "import": true }).to_string()))
+            .unwrap();
+        let pull_resp = app.clone().oneshot(pull_req).await.unwrap();
+        assert_eq!(pull_resp.status(), StatusCode::OK);
+        let pull_body: Value = serde_json::from_slice(&axum::body::to_bytes(pull_resp.into_body(), 1_000_000).await.unwrap()).unwrap();
+        assert_eq!(pull_body["written"], 2);
+        assert_eq!(pull_body["skipped"], 0);
+
+        // 3. 第二次拉取幂等跳过
+        let pull_req2 = Request::builder()
+            .method("POST")
+            .uri("/connectors/openflow/pull")
+            .header("x-litmus-token", &token)
+            .header("content-type", "application/json")
+            .body(Body::from(json!({ "import": true, "use_last_since": true }).to_string()))
+            .unwrap();
+        let pull_resp2 = app.clone().oneshot(pull_req2).await.unwrap();
+        let pull_body2: Value = serde_json::from_slice(&axum::body::to_bytes(pull_resp2.into_body(), 1_000_000).await.unwrap()).unwrap();
+        assert_eq!(pull_body2["written"], 0);
+        assert_eq!(pull_body2["skipped"], 2);
+
+        // 4. 推送本地笔记发射到 WebsFlow 画布 + 邮件管道
+        let push_req = Request::builder()
+            .method("POST")
+            .uri("/connectors/openflow/push")
+            .header("x-litmus-token", &token)
+            .header("content-type", "application/json")
+            .body(Body::from(
+                json!({
+                    "path": "Notes/本地长文.md",
+                    "intent": "websflow_canvas",
+                    "project_id": "alpha-ai",
+                    "page_slug": "alpha-flagship",
+                    "relay_via_email": true
+                })
+                .to_string(),
+            ))
+            .unwrap();
+        let push_resp = app.clone().oneshot(push_req).await.unwrap();
+        assert_eq!(push_resp.status(), StatusCode::OK);
+        let push_body: Value = serde_json::from_slice(&axum::body::to_bytes(push_resp.into_body(), 1_000_000).await.unwrap()).unwrap();
+        let deep_link = push_body["litmus_deep_link"].as_str().unwrap().to_string();
+        assert!(deep_link.starts_with("litmus://note/"));
+
+        // 4b. 用返回的 litmus://note/<id> 反查本地文档路径
+        let dl_req = Request::builder()
+            .method("POST")
+            .uri("/connectors/openflow/deep-link")
+            .header("x-litmus-token", &token)
+            .header("content-type", "application/json")
+            .body(Body::from(json!({ "uri": deep_link }).to_string()))
+            .unwrap();
+        let dl_resp = app.clone().oneshot(dl_req).await.unwrap();
+        let dl_body: Value = serde_json::from_slice(&axum::body::to_bytes(dl_resp.into_body(), 1_000_000).await.unwrap()).unwrap();
+        assert_eq!(dl_body["action"], "note");
+        assert_eq!(dl_body["found"], true);
+        assert_eq!(dl_body["path"], "Notes/本地长文.md");
+
+        // 5. 三库查询
+        let lib_req = Request::builder()
+            .method("GET")
+            .uri("/connectors/openflow/library?library=articles&q=Litmus")
+            .header("x-litmus-token", &token)
+            .body(Body::empty())
+            .unwrap();
+        let lib_resp = app.clone().oneshot(lib_req).await.unwrap();
+        let lib_body: Value = serde_json::from_slice(&axum::body::to_bytes(lib_resp.into_body(), 1_000_000).await.unwrap()).unwrap();
+        assert_eq!(lib_body["counts"]["total"], 6);
+        assert_eq!(lib_body["items"][0]["slug"], "litmus-sync");
+
+        // 6. 一键发文客户端
+        let pub_req = Request::builder()
+            .method("POST")
+            .uri("/connectors/openflow/articles/publish")
+            .header("x-litmus-token", &token)
+            .header("content-type", "application/json")
+            .body(Body::from(json!({ "path": "Notes/本地长文.md", "status": "published" }).to_string()))
+            .unwrap();
+        let pub_resp = app.clone().oneshot(pub_req).await.unwrap();
+        let pub_body: Value = serde_json::from_slice(&axum::body::to_bytes(pub_resp.into_body(), 1_000_000).await.unwrap()).unwrap();
+        assert_eq!(pub_body["status"], "published");
+        assert_eq!(pub_body["full_url"], format!("{site}/article/local-long-post"));
+
+        // 7. 三库批量管理（含本地 path 自动补全）
+        let batch_req = Request::builder()
+            .method("POST")
+            .uri("/connectors/openflow/library/batch")
+            .header("x-litmus-token", &token)
+            .header("content-type", "application/json")
+            .body(Body::from(
+                json!({
+                    "operations": [
+                        { "op": "upsert_article", "path": "Notes/本地长文.md", "status": "published" },
+                        { "op": "archive_item", "library": "articles", "id": "art_01" }
+                    ]
+                })
+                .to_string(),
+            ))
+            .unwrap();
+        let batch_resp = app.clone().oneshot(batch_req).await.unwrap();
+        let batch_body: Value = serde_json::from_slice(&axum::body::to_bytes(batch_resp.into_body(), 1_000_000).await.unwrap()).unwrap();
+        assert_eq!(batch_body["ok"], true);
+        assert_eq!(batch_body["succeeded"], 2);
 
         srv.join().unwrap();
     }

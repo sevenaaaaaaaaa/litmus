@@ -428,6 +428,63 @@ fn ui_state_recents(vault: &Path) -> Vec<String> {
         .unwrap_or_default()
 }
 
+/// URL query 编码（用于把冷启动收到的 `litmus://` 深链转成页面 query 参数）。
+fn encode_query_component(input: &str) -> String {
+    let mut out = String::with_capacity(input.len() * 3 / 2);
+    for &b in input.as_bytes() {
+        let safe = b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~');
+        if safe {
+            out.push(b as char);
+        } else {
+            out.push('%');
+            out.push_str(&format!("{b:02X}"));
+        }
+    }
+    out
+}
+
+/// 将 `litmus://` 深链转换为知识场前端可直接消费的 query 片段。
+fn deep_link_query(uri: &str) -> Option<String> {
+    match litmus_server::connectors::parse_litmus_deep_link(uri).ok()? {
+        litmus_server::connectors::LitmusDeepLink::Note { note_id, path } => {
+            let mut qs = format!("note={}", encode_query_component(&note_id));
+            if let Some(p) = path {
+                qs.push_str("&doc=");
+                qs.push_str(&encode_query_component(&p));
+            }
+            Some(qs)
+        }
+        litmus_server::connectors::LitmusDeepLink::Connect { .. } => {
+            Some(format!("openflow_connect={}", encode_query_component(uri.trim())))
+        }
+        litmus_server::connectors::LitmusDeepLink::Quick => Some("compose=1".into()),
+        litmus_server::connectors::LitmusDeepLink::Compose { text } => {
+            if text.is_empty() {
+                Some("compose=1".into())
+            } else {
+                Some(format!("compose=1&text={}", encode_query_component(&text)))
+            }
+        }
+    }
+}
+
+/// 运行时收到系统传入的 `litmus://` 深链：唤醒主窗口并转发给知识场壳。
+fn forward_deep_link(app: &AppHandle, uri: &str) {
+    if litmus_server::connectors::parse_litmus_deep_link(uri).is_err() {
+        return;
+    }
+    #[cfg(desktop)]
+    show_main(app);
+    if let Some(w) = app.get_webview_window("main") {
+        if let Ok(lit) = serde_json::to_string(uri.trim()) {
+            let js = format!(
+                "try{{if(typeof window.__litmusDeepLink==='function'){{window.__litmusDeepLink({lit});}}else{{window.__PENDING_DEEP_LINK__={lit};}}}}catch(e){{}}"
+            );
+            let _ = w.eval(&js);
+        }
+    }
+}
+
 #[cfg(desktop)]
 fn show_main(app: &AppHandle) {
     if let Some(w) = app.get_webview_window("main") {
@@ -1436,7 +1493,15 @@ pub fn run() {
                 }
             }
             // token 走 query：前端首帧就存进 localStorage，省掉桌面端再登录一次。
-            format!("http://127.0.0.1:{port}/?token={token}")
+            // 若冷启动命令行带了 litmus:// 深链，一并拼进 query 直达目标。
+            let boot_dl = std::env::args()
+                .skip(1)
+                .find(|a| a.to_ascii_lowercase().starts_with("litmus://"))
+                .and_then(|u| deep_link_query(&u));
+            match boot_dl {
+                Some(extra) => format!("http://127.0.0.1:{port}/?token={token}&{extra}"),
+                None => format!("http://127.0.0.1:{port}/?token={token}"),
+            }
         }
             Err(reason) => {
                 eprintln!("[litmus-desktop] {reason}");
@@ -1611,6 +1676,15 @@ pub fn run() {
             if let tauri::RunEvent::Reopen { .. } = event {
                 show_main(app);
             }
+            #[cfg(any(target_os = "macos", target_os = "ios"))]
+            if let tauri::RunEvent::Opened { urls } = &event {
+                for u in urls {
+                    let s = u.as_str();
+                    if s.to_ascii_lowercase().starts_with("litmus://") {
+                        forward_deep_link(app, s);
+                    }
+                }
+            }
             let _ = (app, &event);
         });
 }
@@ -1655,6 +1729,26 @@ mod tests {
         let m = v.ensure_machine().expect("补齐后应能生成设备身份");
         assert!(!m.token.is_empty());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn deep_link_query_maps_all_supported_actions() {
+        assert_eq!(
+            deep_link_query("litmus://note/lm_abc123456789").as_deref(),
+            Some("note=lm_abc123456789")
+        );
+        assert_eq!(
+            deep_link_query("litmus://note/lm_abc?path=Notes%2F%E6%B5%8B%E8%AF%95.md").as_deref(),
+            Some("note=lm_abc&doc=Notes%2F%E6%B5%8B%E8%AF%95.md")
+        );
+        let conn = deep_link_query("litmus://connect?site=https://nownexts.com&code=ofp_12345678").unwrap();
+        assert!(conn.starts_with("openflow_connect=litmus%3A%2F%2Fconnect"));
+        assert_eq!(deep_link_query("litmus://quick").as_deref(), Some("compose=1"));
+        assert_eq!(
+            deep_link_query("litmus://compose?text=hello").as_deref(),
+            Some("compose=1&text=hello")
+        );
+        assert!(deep_link_query("https://example.com").is_none());
     }
 
     #[test]

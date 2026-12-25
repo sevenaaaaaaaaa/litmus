@@ -28,7 +28,7 @@ use std::sync::{Arc, Mutex};
 
 mod field;
 mod entrances;
-mod connectors;
+pub mod connectors;
 mod curate;
 mod wizard;
 mod quiz;
@@ -355,6 +355,13 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/connectors/openflow/pair", post(connectors::openflow_pair))
         .route("/connectors/openflow/status", get(connectors::openflow_status))
         .route("/connectors/openflow/disconnect", post(connectors::openflow_disconnect))
+        .route("/connectors/openflow/deep-link", post(connectors::openflow_deep_link))
+        .route("/connectors/openflow/note", get(connectors::openflow_note_resolve))
+        .route("/connectors/openflow/pull", get(connectors::openflow_pull_preview).post(connectors::openflow_pull))
+        .route("/connectors/openflow/push", post(connectors::openflow_push))
+        .route("/connectors/openflow/library", get(connectors::openflow_library_list))
+        .route("/connectors/openflow/articles/publish", post(connectors::openflow_publish_article))
+        .route("/connectors/openflow/library/batch", post(connectors::openflow_library_batch))
         .route("/field/curate/config", post(curate::set_config))
         .route("/field/curate/apply", post(curate::apply))
         .route("/field/curate/undo", post(curate::undo))
