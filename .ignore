@@ -1,0 +1,20 @@
+# Ripgrep / Agent search exclusions
+target/
+node_modules/
+third_party/
+dist/
+build/
+.venv/
+DerivedData/
+.mimosa/
+.video_agent/
+tmp/
+Cargo.lock
+package-lock.json
+pnpm-lock.yaml
+*.min.js
+*.min.css
+*.map
+*.sqlite
+*.sqlite3
+*.db
