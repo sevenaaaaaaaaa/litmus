@@ -60,7 +60,7 @@ lint：无专门配置（可用 `cargo clippy`）。
   - Android 签名口令：环境变量 `TAURI_KEYSTORE_PASSWORD` / `TAURI_KEY_PASSWORD`，或 gitignored 的 `desktop/android-signing.properties`；keystore `desktop/litmus-release.keystore` 仅本地保存（已移出 git 跟踪）
   - 旧服务器遗留脚本 `/www/wwwroot/litmus/update.sh`（拉 GitHub 构建）在 NAS 上无 cargo **不可用**；NAS 升级一律走 `deploy.sh --fetch-ci`
   - 历史源站：宝塔服务器 `root@172.96.253.73:28766`（2026-11 前），已由 NAS 接替；`deploy/native.sh`、`deploy/litmus.conf`（Apache）为旧路线存档
-- **桌面发版**：每日构建用 `scripts/daily-release.sh`（Nightly，见下文）；正式版用 `scripts/release.sh X.Y.0`。推 `v*` / `nightly` tag 触发 `.github/workflows/desktop.yml`（Windows/Linux 产物 + `latest.json` → GitHub Release，可选同步 R2）；macOS 因 runner 不可用改由本地构建（DMG 由 `release.sh`/`daily-release.sh` 上传，更新归档与 darwin 条目用 `release.sh --updater-only` 补）。Android 需手动构建上传。详见 `.cursor/rules/release.mds`。
+- **桌面与移动发版**：**在 1.0 大版本到来之前取消每日 Nightly 预发布**，统一走正式版 `scripts/release.sh X.Y.0`。「发布」的标准执行口径 = 本地 `/Applications/Litmus.app` 更新 + GitHub 全平台正式版发布（macOS DMG + macOS 更新归档与 `latest.json` + CI Windows/Linux 产物 + iOS IPA + Android APK）+ 同步将 `.ipa` 与 `.apk` 放入 iCloud Drive 根目录（`~/Library/Mobile Documents/com~apple~CloudDocs/`）。推 `v*` tag 触发 `.github/workflows/desktop.yml`（Windows/Linux 产物 + `latest.json` → GitHub Release，可选同步 R2）；macOS 因 runner 不可用改由本地构建（DMG 由 `release.sh` 上传，更新归档与 darwin 条目用 `release.sh --updater-only` 补）。详见 `.cursor/rules/release.mds`。
 - CI：`kernel.yml`、`server.yml` 在 push `main` 时触发（server 限相关路径），`desktop.yml` 由 tag 或手动触发。
 
 ## 版本与发版
@@ -69,21 +69,14 @@ lint：无专门配置（可用 `cargo clippy`）。
 - **正式版**只发主版本 `X.Y.0`（`X.Y.Z` 仅用于正式版紧急修复），用户可见说明写在根目录 `CHANGELOG.md`（新在上；未发布内容放 `## Unreleased`）。
 - **Nightly**：每日构建是唯一滚动预发布 `nightly`（tag 强制移动、prerelease、`--latest=false`），版本 `X.(Y+1).0-nightly.YYYYMMDD` 只在构建时注入、绝不提交；semver 预发布排序保证它低于下一个正式版。应用内更新读 `releases/latest/download/latest.json`，GitHub 的 latest 不含预发布，所以 Nightly 永远不会推给用户。
 
-### 每日 Nightly
+### 每日 Nightly（1.0 前已停用）
 
-**硬性规则：每天开发结束跑一次 daily-release（或由全局 launchd 调度）。**
+**规则：在 1.0 大版本到来之前取消每日 Nightly 预发布**（`~/.local/bin/daily-release-all.sh` 已注释 Litmus，`com.nownexts.daily-release-all.plist` 保持暂停）。以后凡说「发布」，一律按下方「正式版 + 全平台 + iCloud」完整执行：
+1. 本地 macOS App 更新（`/Applications/Litmus.app`）
+2. GitHub 全平台正式版发布（macOS DMG、`latest.json` + macOS `.app.tar.gz`/`.sig`、Windows `.exe`/`.msi`、Linux `.AppImage`/`.deb`/`.rpm`、iOS `.ipa`、Android `.apk`）
+3. 将最新 `.ipa` 和 `.apk` 同步一份到 iCloud Drive 根目录（`~/Library/Mobile Documents/com~apple~CloudDocs/`）
 
-```bash
-scripts/daily-release.sh              # Nightly 构建 + 发布
-scripts/daily-release.sh --dry-run    # 只测试 + 本地打 app/DMG，不打 tag/推送/发布/安装
-scripts/daily-release.sh --no-install # 发布但不替换本机 /Applications/Litmus.app
-scripts/daily-release.sh --force      # 自上次 Nightly 无新提交也重建
-```
-
-- 流程：必须在 `main`、工作区干净、与 `origin/main` 同步（脏或本地领先则打印原因并以 skipped 退出 0，绝不替你提交/推送）→ 自 `nightly` tag 所在提交以来无新提交则跳过 → 内核测试（同 `kernel.yml`）→ 以注入版本本地 `cargo tauri build --bundles app`（`-ld_classic`，CFBundleVersion 取纯数字 `X.Y.Z`）+ `packaging/macos/make-dmg.sh` 打 DMG → 附注 tag `nightly`（首行 `nightly <version>`，CI 据此取版本）强制移到 HEAD 并推送 → 更新唯一预发布「Nightly · YYYY-MM-DD」（说明 = 上个正式 `vX` 以来的提交标题 + 安装说明，删除旧日期资产，DMG `--clobber`）→ 优雅退出本机 Litmus、`ditto` 替换 `/Applications/Litmus.app`、去隔离、原来在运行则重启。
-- 不改版本号、不提交、不打 `vX` tag。中途失败可直接重跑（HEAD 已是 `nightly` 时续跑未完成步骤）；单实例锁；日志 `~/Library/Logs/litmus-daily-release.log`。
-- 最后一行输出结果标记：`RESULT: built nightly <version> <sha>` / `RESULT: skipped <原因>` / `RESULT: dry-run …` / `RESULT: failed <step>`，全局调度据此判定。
-- CI 分工：`nightly` tag 推送后 `desktop.yml` 以 prerelease 模式构建 Windows/Linux 包与 `latest.json`，附到 Nightly 预发布（Linux 跳过 RPM；macOS 不在矩阵内，DMG 由本地脚本上传）。
+（`scripts/daily-release.sh` 保留在仓库中备查，1.0 后如需恢复再启用。）
 
 ### 正式版
 

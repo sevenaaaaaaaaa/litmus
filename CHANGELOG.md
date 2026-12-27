@@ -1,14 +1,15 @@
 # 更新日志
 
-Litmus 的用户可见变化，新版本在上。正式版本只发 `X.Y.0`（紧急修复才发 `X.Y.Z`）；每日构建见 GitHub Releases 里的 **Nightly** 预发布，不在此逐条记录。
+Litmus 的用户可见变化，新版本在上。正式版本只发 `X.Y.0`（紧急修复才发 `X.Y.Z`）；1.0 大版本到来之前取消每日 Nightly 预发布，统一通过正式版发布全平台产物。
 
-## Unreleased
+## 0.37.0 — 2026-12-27 · 跨设备自动双向同步与 OpenFlow 协同工作台
 
 ### OpenFlow 协同工作台：三库批量发文、双向知识/画布推拉与 `litmus://note/` 深链
 
 - **三库批量发文管理**（`/openflow` →「三库批量管理」「发文客户端」）：对接 OpenFlow `library/list`、`articles/publish`、`library/batch`，支持在 Litmus 内统一检索文章库 / 知识库 / 页面库、多选批量发布/转草稿/改分类加标签/安全归档，以及单篇或批量将本地笔记一键发文或写入项目知识库（无 `content.publish` 权限时自动安全降级为草稿）。
 - **双向知识与多画布推拉**（`/openflow` →「双向知识与画布」）：对接 `knowledge/pull` 与 `knowledge/push`，支持将 OpenFlow 多项目文档、ProDeck 动态项目、三类云端画布快照、经营周报、已验证打法与零真剪藏按分类幂等拉取到 `Notes/OpenFlow/`；本地笔记可按意图发射到知识库、Offer 草案、WebsFlow 页面画布、MFlow 看板画布、ProDeck 项目文档与 Campaign 增长画布，并支持经邮件管道流转给 LinkTo。
 - **`litmus://note/` 反跳深链**：补齐 macOS（`Info.plist` + `RunEvent::Opened`）、Android（`AndroidManifest.xml`）与前端（`/?note=…`、`/?openflow_connect=…`、`window.__litmusDeepLink`）全链路深链处理；点击 OpenFlow 生成的 `litmus://note/<note_id>` 可按本地映射表、frontmatter 或标题哈希直达对应笔记。
+- **OpenFlow Platform v3 底座**：接入 ForwardAuth HMAC-SHA256 鉴权、AI Gateway（ConFlow）与 `connector-litmus` 60 秒配对码 / `litmus://connect` 深链绑定与实时验活。
 
 ### 跨设备同步：自动、带删除和改名、能合并
 
@@ -16,7 +17,14 @@ Litmus 的用户可见变化，新版本在上。正式版本只发 `X.Y.0`（�
 - **删除和改名跟到所有设备**：本机删掉的已同步笔记，服务器上那份没被别处改过才跟着删；远端删掉的，本机没改过才跟着删。删掉的都进回收站，可找回。一边删、一边改时保留改的版本。一次少掉大半（像是库没挂上 / 服务器换了空库）时不传播删除。
 - **两边改了同一篇的不同地方自动合并**：按行三方合并，只有改到同一处才各存一份冲突副本。冲突副本不再每轮重复上传。
 - 同步范围默认改为「全部」；服务器 `DELETE /doc` 支持 `x-base-hash`（已被别处改过就 409 不删）；`/sync/manifest` 指纹加上纳秒，同一秒内的改动不会漏。
-- 需要同时升级服务器（`deploy.sh --fetch-ci`）；旧服务器也能用，删除前客户端会先核对远端内容。
+- 网页端修复 Cloudflare Rocket Loader 延迟执行问题，以及远端返回错误网页时的登录/同步报错展示。
+
+### 升级方式
+
+- macOS：装 Release 里的 `Litmus_0.37.0_aarch64.dmg` 覆盖安装，或应用内自动更新；库不用动。
+- Windows / Linux：安装 Release 里的 `.exe` / `.msi` / `.AppImage` / `.deb` / `.rpm`。
+- iOS / Android：从 Release 或 iCloud Drive 获取 `Litmus-0.37.0-ios-arm64-unsigned.ipa` / `Litmus-mobile-0.37.0-arm64.apk`。
+- 服务器：在 `main` 上执行 `./deploy/deploy.sh --server-only --fetch-ci`（NAS 已更新）。
 
 ## 0.36.0 — 2026-11-25 · 解锁码：128 位、一张可上传的卡、一台设备只问一次
 
